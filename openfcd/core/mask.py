@@ -1,19 +1,21 @@
-"""Detect occluding objects in an FCD image."""
+"""Detect and rasterize opaque bodies that occlude the pattern."""
+
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional, Sequence
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, uniform_filter
-from skimage.morphology import dilation, binary_erosion, disk
+from skimage.morphology import dilation, disk, erosion
 
-from openfcd.core.fcd import Carrier, carrier_amplitude
+from openfcd.core.fcd import carrier_amplitude
+from openfcd.core.types import Carrier
 
 
 @dataclass
 class Box:
-    """Axis-aligned box, image coords (row0, col0, height, width)."""
+    """Axis-aligned box in image pixels."""
+
     row0: int
     col0: int
     height: int
@@ -22,68 +24,36 @@ class Box:
 
 @dataclass
 class Polygon:
-    """Closed polygon, vertices as list of (row, col) tuples."""
-    vertices: list   # [(row, col), ...] in image coordinates
+    """Closed polygon in image pixels."""
+
+    vertices: list  # [(row, col), ...]
 
     @classmethod
-    def from_box(cls, b: Box) -> "Polygon":
+    def from_box(cls, b: Box) -> Polygon:
         r0, c0 = b.row0, b.col0
         r1, c1 = r0 + b.height, c0 + b.width
         return cls([(r0, c0), (r0, c1), (r1, c1), (r1, c0)])
 
-    @classmethod
-    def from_oriented_rect(cls, center_rc: tuple, size_hw: tuple,
-                            angle_deg: float) -> "Polygon":
-        """center_rc=(row, col), size_hw=(h, w), angle in degrees CCW."""
-        cy, cx = center_rc
-        h, w = size_hw
-        a = np.deg2rad(angle_deg)
-        cos_a, sin_a = np.cos(a), np.sin(a)
-        dx = w / 2.0
-        dy = h / 2.0
-        local = np.array([[-dx, -dy], [dx, -dy], [dx, dy], [-dx, dy]])
-        rot = np.array([[cos_a, -sin_a], [sin_a, cos_a]])
-        world = local @ rot.T
-        verts = [(cy + p[1], cx + p[0]) for p in world]
-        return cls(verts)
-
-    def bbox(self) -> Box:
-        rs = [v[0] for v in self.vertices]
-        cs = [v[1] for v in self.vertices]
-        r0 = int(min(rs)); c0 = int(min(cs))
-        return Box(r0, c0, int(max(rs)) - r0, int(max(cs)) - c0)
-
-    def centroid(self) -> tuple:
-        rs = [v[0] for v in self.vertices]
-        cs = [v[1] for v in self.vertices]
-        return (sum(rs) / len(rs), sum(cs) / len(cs))
-
-    def shifted(self, drow: int, dcol: int) -> "Polygon":
+    def shifted(self, drow: int, dcol: int) -> Polygon:
         return Polygon([(v[0] + drow, v[1] + dcol) for v in self.vertices])
 
 
-def auto_mask(img: np.ndarray,
-              carriers: Optional[Sequence[Carrier]] = None,
-              carrier_period_px: float = 14.0,
-              threshold_ratio: float = 0.35,
-              dilate_px: int = 8) -> np.ndarray:
-    """Automatic occlusion mask.
+def auto_mask(
+    img: np.ndarray,
+    carriers: Sequence[Carrier],
+    threshold_ratio: float = 0.35,
+    dilate_px: int = 8,
+) -> np.ndarray:
+    """Return a boolean mask of occluded pixels.
 
-    If ``carriers`` is provided, use the demodulated envelope (more
-    physically grounded). Otherwise fall back to a simple bandpass-energy
-    metric.
+    Pixels with a carrier amplitude below ``threshold_ratio`` times the median
+    are masked. The result is cleared of speckles and dilated by ``dilate_px``.
     """
-    if carriers is not None:
-        energy = carrier_amplitude(img, carriers)
-    else:
-        bg = gaussian_filter(img.astype(float), sigma=carrier_period_px * 2)
-        hp = img.astype(float) - bg
-        energy = uniform_filter(hp ** 2, size=int(carrier_period_px * 2)) ** 0.5
-
+    energy = carrier_amplitude(img, carriers)
     pos = energy[energy > 0]
     ref = float(np.median(pos)) if pos.size else 1.0
     raw = energy < (threshold_ratio * ref)
-    raw = binary_erosion(raw, disk(2))     # remove speckles
+    raw = erosion(raw, disk(2))  # remove speckles
     if raw.any():
         raw = dilation(raw, disk(dilate_px))
     return raw
@@ -102,9 +72,8 @@ def detect_filament_occluders(
 ) -> np.ndarray:
     """Detect thin elongated occluders such as wires.
 
-    Physically these are regions where the checkerboard carrier envelope
-    collapses along a narrow filament. We intentionally *do not* erode first,
-    because that would erase the very structures we want to preserve.
+    Such regions show a collapsed carrier amplitude along a narrow filament.
+    The raw mask is not eroded, because erosion would erase them.
     """
     from skimage.measure import label, regionprops
 
@@ -140,34 +109,11 @@ def detect_filament_occluders(
     return out
 
 
-def manual_mask(shape: tuple, boxes: Sequence[Box],
-                dilate_px: int = 0) -> np.ndarray:
-    m = np.zeros(shape, dtype=bool)
-    for b in boxes:
-        r0 = max(0, b.row0)
-        c0 = max(0, b.col0)
-        r1 = min(shape[0], b.row0 + b.height)
-        c1 = min(shape[1], b.col0 + b.width)
-        m[r0:r1, c0:c1] = True
-    if dilate_px > 0 and m.any():
-        m = dilation(m, disk(dilate_px))
-    return m
-
-
-def rectangular_mask(shape: tuple, box: Box, pad_px: int = 0) -> np.ndarray:
-    """Single rectangular boolean mask. Identical shape across frames."""
-    return manual_mask(shape, [Box(box.row0 - pad_px, box.col0 - pad_px,
-                                    box.height + 2 * pad_px,
-                                    box.width + 2 * pad_px)])
-
-
-def polygon_mask(shape: tuple, poly: Polygon,
-                 dilate_px: int = 0) -> np.ndarray:
-    """Boolean mask filled inside the polygon."""
+def polygon_mask(shape: tuple, poly: Polygon, dilate_px: int = 0) -> np.ndarray:
+    """Return a boolean mask of the polygon interior, clipped to ``shape``."""
     from skimage.draw import polygon as draw_polygon
-    rr, cc = draw_polygon([v[0] for v in poly.vertices],
-                          [v[1] for v in poly.vertices],
-                          shape=shape)
+
+    rr, cc = draw_polygon([v[0] for v in poly.vertices], [v[1] for v in poly.vertices], shape=shape)
     m = np.zeros(shape, dtype=bool)
     m[rr, cc] = True
     if dilate_px > 0 and m.any():
@@ -176,12 +122,13 @@ def polygon_mask(shape: tuple, poly: Polygon,
 
 
 def _min_area_rect_corners(points: np.ndarray) -> list[tuple[float, float]]:
-    """Minimum-area oriented bounding rectangle via rotating calipers on convex hull.
+    """Return the four (row, col) corners of the minimum-area bounding rectangle.
 
-    points: (N, 2) array of (row, col) coordinates.
-    Returns 4 (row, col) corner tuples.
+    ``points`` is an (N, 2) array of (row, col). Fewer than three points give
+    the axis-aligned box.
     """
-    from scipy.spatial import ConvexHull
+    from scipy.spatial import ConvexHull, QhullError
+
     if len(points) < 3:
         r0, c0 = points.min(axis=0)
         r1, c1 = points.max(axis=0)
@@ -189,7 +136,9 @@ def _min_area_rect_corners(points: np.ndarray) -> list[tuple[float, float]]:
     try:
         hull = ConvexHull(points)
         hull_pts = points[hull.vertices]
-    except Exception:
+    except QhullError:
+        # Degenerate input (e.g. collinear points): search over the raw points
+        # instead of failing.
         hull_pts = points
     n = len(hull_pts)
     min_area = float("inf")
@@ -208,28 +157,33 @@ def _min_area_rect_corners(points: np.ndarray) -> list[tuple[float, float]]:
         area = (hi_u - lo_u) * (hi_v - lo_v)
         if area < min_area:
             min_area = area
-            corners = np.array([
-                lo_u * u + lo_v * v,
-                hi_u * u + lo_v * v,
-                hi_u * u + hi_v * v,
-                lo_u * u + hi_v * v,
-            ])
+            corners = np.array(
+                [
+                    lo_u * u + lo_v * v,
+                    hi_u * u + lo_v * v,
+                    hi_u * u + hi_v * v,
+                    lo_u * u + hi_v * v,
+                ]
+            )
             best = [(float(c[0]), float(c[1])) for c in corners]
     return best
 
 
-def find_oriented_polygon(mask: np.ndarray,
-                           edge_margin: int = 20) -> Optional[Polygon]:
-    """Minimum-area oriented rectangle around the largest interior mask blob."""
-    from skimage.measure import label, regionprops, find_contours
+def find_oriented_polygon(mask: np.ndarray, edge_margin: int = 20) -> Polygon | None:
+    """Return the minimum-area rectangle around the largest interior mask region.
+
+    Regions within ``edge_margin`` px of the image border are ignored. Returns
+    ``None`` when no region qualifies.
+    """
+    from skimage.measure import find_contours, label, regionprops
+
     lab = label(mask.astype(np.uint8))
     h, w = mask.shape
     biggest = None
     best_area = 0
     for r in regionprops(lab):
         r0, c0, r1, c1 = r.bbox
-        if (r0 < edge_margin or c0 < edge_margin
-                or r1 > h - edge_margin or c1 > w - edge_margin):
+        if r0 < edge_margin or c0 < edge_margin or r1 > h - edge_margin or c1 > w - edge_margin:
             continue
         if r.area > best_area:
             best_area = r.area
@@ -245,73 +199,27 @@ def find_oriented_polygon(mask: np.ndarray,
     return Polygon(verts)
 
 
-def estimate_object_dimensions(body_mask: np.ndarray,
-                                center_rc: tuple[float, float],
-                                angle_deg: float,
-                                percentile: float = 98.0,
-                                min_pixels: int = 30
-                                ) -> Optional[tuple[float, float]]:
-    """Measure the object's long / short extent from mask pixels.
+def find_largest_interior_blob(
+    mask: np.ndarray, edge_margin: int = 20, cluster_dilate_px: int = 6
+) -> Box | None:
+    """Return the box of the largest mask region away from the image edges.
 
-    Given a tight body mask and a long-axis angle (deg, from +col axis,
-    (row, col) basis), project every mask pixel onto the long and short
-    axis directions and return ``(L, S)`` as the robust span (p98-p2 by
-    default). Returns ``None`` if the mask has fewer than ``min_pixels``
-    active pixels.
-
-    The percentile trim suppresses a few stray pixels (wire remnants,
-    speckle) without needing shape priors, so this works for any object
-    shape as long as the mask roughly covers the body.
-    """
-    if not body_mask.any():
-        return None
-    ys, xs = np.where(body_mask)
-    if ys.size < min_pixels:
-        return None
-    cy, cx = center_rc
-    a = np.deg2rad(angle_deg)
-    dy = ys - cy
-    dx = xs - cx
-    proj_long = dy * np.sin(a) + dx * np.cos(a)
-    proj_short = dy * np.cos(a) - dx * np.sin(a)
-    lo = 100.0 - percentile
-    hi = percentile
-    span_long = float(np.percentile(proj_long, hi) - np.percentile(proj_long, lo))
-    span_short = float(np.percentile(proj_short, hi) - np.percentile(proj_short, lo))
-    L = max(span_long, span_short)
-    S = min(span_long, span_short)
-    if L < 1.0 or S < 1.0:
-        return None
-    return (L, S)
-
-
-def union(*masks: np.ndarray) -> np.ndarray:
-    out = np.zeros_like(masks[0], dtype=bool)
-    for m in masks:
-        out |= m
-    return out
-
-
-def find_largest_interior_blob(mask: np.ndarray, edge_margin: int = 20,
-                               cluster_dilate_px: int = 6) -> Optional[Box]:
-    """Largest mask blob whose bbox does not touch image edges.
-
-    The hand enters from a corner; the robot lives in the middle. So this
-    returns the robot bbox while ignoring the hand.
-
-    `cluster_dilate_px` lightly closes nearby specks so the robot's
-    fragmented mask becomes one connected component before regionprops.
+    Regions within ``edge_margin`` px of the border, such as occluders entering
+    from outside the frame, are ignored. The mask is first dilated by
+    ``cluster_dilate_px`` to join nearby fragments, and the returned box is
+    shrunk by the same amount.
     """
     from skimage.morphology import dilation
+
     work = dilation(mask, disk(cluster_dilate_px)) if mask.any() else mask
     from skimage.measure import label, regionprops
+
     lab = label(work.astype(np.uint8))
     h, w = mask.shape
     candidates = []
     for r in regionprops(lab):
         r0, c0, r1, c1 = r.bbox
-        if (r0 < edge_margin or c0 < edge_margin
-                or r1 > h - edge_margin or c1 > w - edge_margin):
+        if r0 < edge_margin or c0 < edge_margin or r1 > h - edge_margin or c1 > w - edge_margin:
             continue
         candidates.append(r)
     if not candidates:
@@ -319,6 +227,6 @@ def find_largest_interior_blob(mask: np.ndarray, edge_margin: int = 20,
     biggest = max(candidates, key=lambda r: r.area)
     r0, c0, r1, c1 = biggest.bbox
     pad = cluster_dilate_px
-    return Box(int(r0 + pad), int(c0 + pad),
-               int(max(1, r1 - r0 - 2 * pad)),
-               int(max(1, c1 - c0 - 2 * pad)))
+    return Box(
+        int(r0 + pad), int(c0 + pad), int(max(1, r1 - r0 - 2 * pad)), int(max(1, c1 - c0 - 2 * pad))
+    )

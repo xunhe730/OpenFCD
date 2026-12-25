@@ -1,21 +1,18 @@
 """TDD tests for _SingleFrameWorker — single-frame compute preview."""
+
 from __future__ import annotations
 
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
-from datetime import datetime, timezone
 
 import numpy as np
 import pytest
-
 from PyQt6.QtCore import QCoreApplication
 
-from PyQt6.QtCore import QCoreApplication
-
-
-from openfcd.io.project import ProjectModel
-from openfcd.io.annotation import AnnotationSchema
 from openfcd.gui.mainwindow import _SingleFrameWorker
+from openfcd.io.annotation import AnnotationSchema
+from openfcd.io.project import ProjectModel
 
 
 def _make_mock_project(
@@ -40,7 +37,9 @@ def _make_mock_project(
     x, y = np.meshgrid(np.arange(size), np.arange(size))
     ref_arr = (np.sin(2 * np.pi * x / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(np.uint8)
     # Deformed: slightly shifted pattern
-    def_arr = (np.sin(2 * np.pi * (x + 0.5) / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(np.uint8)
+    def_arr = (np.sin(2 * np.pi * (x + 0.5) / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(
+        np.uint8
+    )
 
     ref_path = img_dir / "ref.png"
     frame_path = img_dir / "frame_000.png"
@@ -50,7 +49,7 @@ def _make_mock_project(
     proj = ProjectModel(
         format_version=0,
         name="test",
-        created=datetime.now(timezone.utc).isoformat(),
+        created=datetime.now(UTC).isoformat(),
         geometry={
             "pattern_period_mm": 1.2,
             "optical_stack": {
@@ -58,7 +57,9 @@ def _make_mock_project(
                 "layers": [
                     {"thickness_mm": 3.0, "medium": "glass", "n": 1.5},
                     {"thickness_mm": 12.0, "medium": "water", "n": 1.333},
-                ] if preset != "custom" else [],
+                ]
+                if preset != "custom"
+                else [],
             },
         },
         data={
@@ -76,6 +77,7 @@ def _make_mock_project(
 
 def _write_gray(path: Path, arr: np.ndarray) -> None:
     from skimage.io import imsave
+
     imsave(str(path), arr)
 
 
@@ -94,19 +96,22 @@ def _capture_frame_done(results: list):
 class TestSingleFrameWorker:
     """Tests for _SingleFrameWorker background compute thread."""
 
-    def test_single_frame_worker_ignores_hidden_global_polygon(
+    def test_single_frame_worker_uses_visible_global_polygon_as_fallback(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Global polygons are not applied to frames with no visible per-frame mask."""
+        """A visible global body polygon applies when no frame polygon exists."""
         from openfcd.pipeline.frame import FrameResult
-        app = QCoreApplication.instance() or QCoreApplication([])
+
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project()
         ann = AnnotationSchema(
-            polygons=[{
-                "vertices": [[40, 40], [40, 80], [90, 80], [90, 40]],
-                "label": "body",
-            }]
+            polygons=[
+                {
+                    "vertices": [[40, 40], [40, 80], [90, 80], [90, 40]],
+                    "label": "body",
+                }
+            ]
         )
         seen: list = []
 
@@ -128,11 +133,12 @@ class TestSingleFrameWorker:
         worker.run()
 
         assert errors == []
-        assert seen == [None]
+        assert len(seen) == 1
+        assert seen[0] is not None
 
     def test_single_frame_worker_emits_frame_done(self) -> None:
         """Valid images and geometry → frame_done signal fires with eta_mm array."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project()
         ann = _make_annotation()
@@ -160,11 +166,9 @@ class TestSingleFrameWorker:
         assert eta_mm.ndim == 2
         assert eta_mm.shape == (128, 128)
 
-    def test_single_frame_worker_passes_cancel_token(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_single_frame_worker_passes_cancel_token(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Single-frame Cancel should interrupt the same compute path as Run."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project()
         ann = _make_annotation()
@@ -194,7 +198,7 @@ class TestSingleFrameWorker:
 
     def test_single_frame_worker_emits_frame_failed_on_empty_layers(self) -> None:
         """preset=custom with layers=[] → frame_failed signal fires."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project(preset="custom")
         ann = _make_annotation()
@@ -218,7 +222,7 @@ class TestSingleFrameWorker:
 
     def test_single_frame_worker_no_hdf5_writes(self) -> None:
         """After single-frame compute, no HDF5 files should exist in runs/."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project()
         ann = _make_annotation()
@@ -244,7 +248,7 @@ class TestSingleFrameWorker:
 
     def test_single_frame_worker_applies_roi_annotation(self) -> None:
         """ROI annotation crops compute; result is embedded back in ref_shape for both signals."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project()
         ann = AnnotationSchema(roi={"x": 12, "y": 20, "width": 40, "height": 30})
@@ -266,7 +270,7 @@ class TestSingleFrameWorker:
         assert len(errors) == 0, f"Unexpected worker failure: {errors}"
         assert len(results) == 1
         eta_overlay, eta_mm = results[0]
-        # Both signals now carry the full ref_shape-embedded array (new API invariant).
+        # Both arguments carry an array embedded in the full reference shape.
         assert eta_overlay.shape == (128, 128)
         assert eta_mm.shape == (128, 128)
         # ROI region should have some finite values; outside should be NaN.
@@ -275,16 +279,18 @@ class TestSingleFrameWorker:
 
     def test_single_frame_worker_ref_vs_ref_with_mask_stays_near_zero(self) -> None:
         """Self-test with a manual mask should not invent ring artefacts."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, _frame_path = _make_mock_project()
         ref_path = Path(proj.data.frames_dir) / "ref.png"
         ann = AnnotationSchema(
             frame_polygons={
-                "ref.png": [{
-                    "vertices": [[40, 40], [40, 80], [90, 80], [90, 40]],
-                    "label": "body",
-                }]
+                "ref.png": [
+                    {
+                        "vertices": [[40, 40], [40, 80], [90, 80], [90, 40]],
+                        "label": "body",
+                    }
+                ]
             }
         )
 
@@ -312,16 +318,17 @@ class TestSingleFrameWorker:
 
     def test_single_frame_worker_auto_masks_thin_wire_occluder(self) -> None:
         """A thin dark filament should be auto-masked instead of turning into a sharp eta jump."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])
 
         proj, project_dir, frame_path = _make_mock_project()
         ref_path = Path(proj.data.frames_dir) / "ref.png"
 
         from skimage.io import imread, imsave
+
         # Paint the same wire on both reference and deformed frames — physical
-        # filaments are static occluders present in both. The detector now
-        # runs on the reference image (frame.py), so a wire only on the
-        # deformed frame would no longer be auto-masked.
+        # filaments are static occluders present in both. The detector runs on
+        # the reference image (frame.py), so a wire only on the deformed frame
+        # is not auto-masked.
         for path in (ref_path, frame_path):
             arr = imread(str(path)).astype(np.uint8)
             arr[20:110, 60:63] = 0

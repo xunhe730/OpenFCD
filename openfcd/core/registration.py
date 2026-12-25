@@ -1,10 +1,9 @@
-"""Image registration utilities for FCD preprocessing.
+"""Match the spatial scale of the reference image to the deformed image.
 
-The main entry point is ``scale_normalize_reference``, which detects a carrier-period
-mismatch between the reference and deformed flatfield images and rescales the reference
-to match the deformed image's spatial scale.  When ref and def were captured at the
-same camera zoom the function is a no-op (returns inputs unchanged).
+A mismatch in carrier period, for example from a different camera zoom, is
+corrected by rescaling the reference.
 """
+
 from __future__ import annotations
 
 import logging
@@ -13,22 +12,19 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from openfcd.core.fcd import Carrier
+    from openfcd.core.types import Carrier
 
 log = logging.getLogger(__name__)
 
-_SCALE_TOLERANCE = 0.005  # < 0.5 % → no correction (empirical:
-                          #  a 2 % mismatch already randomises FCD phase;
-                          #  zoom + carrier-recompute cost is negligible,
-                          #  so prefer aggressive normalisation.)
-_SCALE_WARN_THRESHOLD = 0.10  # ≥ 10 % → emit warning
+# Deviations up to 0.5 % are not corrected. The threshold is tight because the
+# FCD phase is sensitive to a carrier mismatch.
+_SCALE_TOLERANCE = 0.005
+_SCALE_WARN_THRESHOLD = 0.10  # relative deviation that triggers a warning
 
 
 def _mean_carrier_period_px(carriers: list[Carrier]) -> float:
     """Return mean carrier spatial period in pixels."""
-    return float(np.mean(
-        [(2.0 * np.pi) / np.linalg.norm(c.k_loc) for c in carriers]
-    ))
+    return float(np.mean([(2.0 * np.pi) / np.linalg.norm(c.k_loc) for c in carriers]))
 
 
 def scale_normalize_reference(
@@ -59,17 +55,18 @@ def scale_normalize_reference(
     aligned_carriers:
         Carriers recomputed on *aligned_ref_ff* (or *carriers_ref* if unchanged).
     scale:
-        Applied scale factor (``period_def / period_ref``).  1.0 means no change.
+        ``period_def / period_ref``. Within *tolerance* it is returned but not
+        applied; it is 1.0 if the periods could not be measured.
     valid_crop:
         ``(r0, c0, h, w)`` slice of *def_ff* that spatially corresponds to
         *aligned_ref_ff* when scale < 1.  The caller should crop *def_ff* to
         ``def_ff[r0:r0+h, c0:c0+w]`` before running FCD.  ``None`` when the
         full images are used (scale ≥ 1 or no correction applied).
     """
-    from openfcd.core.fcd import calculate_carriers
     from scipy.ndimage import zoom
 
-    # Detect carriers in deformed image
+    from openfcd.core.fcd import calculate_carriers
+
     try:
         carriers_def = calculate_carriers(def_ff - def_ff.mean())
     except RuntimeError:
@@ -115,17 +112,16 @@ def scale_normalize_reference(
     hz, wz = ref_zoomed.shape
 
     if scale > 1.0:
-        # Zoomed image is larger — take the centre crop; full image remains valid.
+        # The zoomed image is larger: its center crop covers the full frame.
         r0 = (hz - h) // 2
         c0 = (wz - w) // 2
-        ref_aligned = ref_zoomed[r0: r0 + h, c0: c0 + w]
+        ref_aligned = ref_zoomed[r0 : r0 + h, c0 : c0 + w]
         carriers_aligned = calculate_carriers(ref_aligned - ref_aligned.mean())
         return ref_aligned, carriers_aligned, scale, None
     else:
-        # Zoomed image is smaller. Return it as-is (no padding) and tell the
-        # caller which centre slice of def_ff corresponds to this ref.
-        # Padding with a constant would leave def's carrier unpaired in the
-        # border region, causing checkerboard leakage through FCD integration.
+        # The zoomed image is smaller. Do not pad it: a constant border would
+        # leave the deformed carrier unpaired there and leak the checkerboard
+        # into the integrated field. Report the matching crop instead.
         r0 = (h - hz) // 2
         c0 = (w - wz) // 2
         carriers_aligned = calculate_carriers(ref_zoomed - ref_zoomed.mean())

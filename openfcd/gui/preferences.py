@@ -1,18 +1,15 @@
-"""User preferences — QSettings-backed singleton for persistent UX state.
+"""Persistent user preferences, stored in ``QSettings``.
 
-Stores last-used directories, file patterns, and physical parameters so the
-NewProject wizard, file dialogs, and parameter forms can pre-populate sensible
-starting values rather than hardcoded defaults.
-
-The class accepts a ``backend: dict | None`` injection so unit tests can run
-without a QApplication. When ``backend`` is None we lazily create a QSettings
-instance scoped to ('OpenFCD', 'OpenFCD').
+Last-used directories, file pattern and physical parameters pre-populate the
+new-project wizard, file dialogs and parameter forms. Tests can inject a dict
+as the backend to avoid ``QSettings``.
 """
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from pathlib import Path
-from typing import Any, MutableMapping
+from typing import Any
 
 _RECENT_PROJECTS_CAP = 8
 
@@ -25,7 +22,6 @@ _DEFAULTS: dict[str, Any] = {
     "last_glass_thickness_mm": 0.0,
     "last_fluid_depth_mm": 0.0,
     "recent_projects": [],
-    "fast_compute": False,
     "last_export_dir": "",
     "window_geometry": b"",
     "window_state": b"",
@@ -34,10 +30,10 @@ _DEFAULTS: dict[str, Any] = {
 
 
 class _QSettingsBackend(MutableMapping[str, Any]):
-    """Adapter making QSettings look like a dict for our purposes."""
+    """Mapping interface over ``QSettings``."""
 
     def __init__(self) -> None:
-        from PyQt6.QtCore import QSettings  # imported lazily
+        from PyQt6.QtCore import QSettings  # lazy, so a dict backend needs no Qt
 
         self._qs = QSettings("OpenFCD", "OpenFCD")
 
@@ -62,14 +58,13 @@ class _QSettingsBackend(MutableMapping[str, Any]):
 
 
 class UserPrefs:
-    """Type-safe accessor over a key/value backend (QSettings or a dict)."""
+    """Typed access to preferences in ``QSettings`` or an injected mapping."""
 
     def __init__(self, backend: MutableMapping[str, Any] | None = None) -> None:
         self._backend: MutableMapping[str, Any] = (
             backend if backend is not None else _QSettingsBackend()
         )
 
-    # ── generic helpers ────────────────────────────────────────────────
     def _get(self, key: str, default: Any) -> Any:
         try:
             value = self._backend[key]
@@ -86,12 +81,12 @@ class UserPrefs:
     def _coerce_bytes(value: Any, default: bytes = b"") -> bytes:
         if isinstance(value, (bytes, bytearray, memoryview)):
             return bytes(value)
-        # QByteArray (optional dep — check by class name to avoid import at module level)
+        # Match QByteArray by class name so that this module does not import Qt.
         if type(value).__name__ == "QByteArray":
             return bytes(value)
         if isinstance(value, str):
-            # QSettings on macOS plist may round-trip QByteArray as a str;
-            # latin-1 is byte-preserving (maps 0x00-0xFF identically).
+            # The macOS QSettings backend may return a QByteArray as str; latin-1
+            # maps code points 0x00-0xFF to the same byte values.
             return value.encode("latin-1", errors="ignore")
         return default
 
@@ -118,7 +113,6 @@ class UserPrefs:
             return [str(item) for item in value if item]
         return []
 
-    # ── string-valued preferences ──────────────────────────────────────
     @property
     def last_project_dir(self) -> str:
         return self._coerce_str(self._get("last_project_dir", ""), "")
@@ -165,7 +159,6 @@ class UserPrefs:
     def last_optical_preset(self, value: str) -> None:
         self._set("last_optical_preset", str(value or _DEFAULTS["last_optical_preset"]))
 
-    # ── float-valued physical parameters ───────────────────────────────
     @property
     def last_pattern_period_mm(self) -> float:
         return self._coerce_float(self._get("last_pattern_period_mm", 0.0), 0.0)
@@ -190,34 +183,12 @@ class UserPrefs:
     def last_fluid_depth_mm(self, value: float) -> None:
         self._set("last_fluid_depth_mm", float(value))
 
-    # ── parallel-compute toggle ────────────────────────────────────────
-    @staticmethod
-    def _coerce_bool(value: Any, default: bool) -> bool:
-        if isinstance(value, bool):
-            return value
-        if value is None:
-            return default
-        if isinstance(value, (int, float)):
-            return bool(value)
-        if isinstance(value, str):
-            return value.strip().lower() in ("1", "true", "yes", "on")
-        return default
-
-    @property
-    def fast_compute(self) -> bool:
-        return self._coerce_bool(self._get("fast_compute", False), False)
-
-    @fast_compute.setter
-    def fast_compute(self, value: bool) -> None:
-        self._set("fast_compute", bool(value))
-
-    # ── recent projects (capped MRU list) ──────────────────────────────
     @property
     def recent_projects(self) -> list[str]:
         return self._coerce_str_list(self._get("recent_projects", []))
 
     def add_recent_project(self, path: str | Path) -> list[str]:
-        """Push *path* to the front of the MRU list, dedup, cap at 8."""
+        """Move ``path`` to the front of the recent list and return the list."""
         text = str(path).strip()
         if not text:
             return self.recent_projects
@@ -230,7 +201,6 @@ class UserPrefs:
     def clear_recent_projects(self) -> None:
         self._set("recent_projects", [])
 
-    # ── window geometry / state ────────────────────────────────────────
     @property
     def window_geometry(self) -> bytes:
         return self._coerce_bytes(self._get("window_geometry", b""))
@@ -255,7 +225,6 @@ class UserPrefs:
     def splitter_state(self, value: bytes | bytearray) -> None:
         self._set("splitter_state", bytes(value or b""))
 
-    # ── bulk reset ─────────────────────────────────────────────────────
     def reset(self) -> None:
         """Reset all known preferences to their defaults."""
         for key, default in _DEFAULTS.items():
@@ -266,7 +235,7 @@ _singleton: UserPrefs | None = None
 
 
 def get_prefs() -> UserPrefs:
-    """Return the process-wide UserPrefs singleton (lazy QSettings backed)."""
+    """Return the process-wide ``UserPrefs``, creating it on first use."""
     global _singleton
     if _singleton is None:
         _singleton = UserPrefs()
@@ -274,6 +243,6 @@ def get_prefs() -> UserPrefs:
 
 
 def reset_prefs_singleton() -> None:
-    """Clear the cached singleton (intended for tests)."""
+    """Drop the shared ``UserPrefs`` instance; intended for tests."""
     global _singleton
     _singleton = None

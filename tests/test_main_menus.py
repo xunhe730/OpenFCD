@@ -1,4 +1,5 @@
-"""Smoke tests for MainWindow menu wiring (no more empty shells)."""
+"""Smoke tests for MainWindow menu wiring (every menu has real actions)."""
+
 from __future__ import annotations
 
 import os
@@ -58,15 +59,17 @@ def test_each_menu_has_at_least_one_real_action(main_window, name) -> None:
     menu = _build(name, main_window)
     actions = [a for a in menu.actions() if not a.isSeparator()]
     assert actions, f"{name} menu produced no actions"
-    # Make sure none of them is the legacy "Not applicable" placeholder.
+    # Make sure none of them is the "Not applicable" placeholder.
     for act in actions:
         assert "Not applicable" not in act.text()
 
 
 def test_recent_projects_submenu_lists_prefs_entries(main_window) -> None:
-    main_window._prefs = UserPrefs(backend={
-        "recent_projects": ["/x/foo.ofcd", "/y/bar.ofcd"],
-    })
+    main_window._prefs = UserPrefs(
+        backend={
+            "recent_projects": ["/x/foo.ofcd", "/y/bar.ofcd"],
+        }
+    )
     menu = _build("File", main_window)
     recent = next(a for a in menu.actions() if a.text() == "Recent Projects")
     sub = recent.menu()
@@ -89,9 +92,11 @@ def test_recent_projects_submenu_empty_state(main_window) -> None:
 def test_recent_projects_marks_missing_paths(main_window, tmp_path) -> None:
     real = tmp_path / "real.ofcd"
     real.mkdir()
-    main_window._prefs = UserPrefs(backend={
-        "recent_projects": [str(real), "/does/not/exist.ofcd"],
-    })
+    main_window._prefs = UserPrefs(
+        backend={
+            "recent_projects": [str(real), "/does/not/exist.ofcd"],
+        }
+    )
     menu = _build("File", main_window)
     sub = next(a for a in menu.actions() if a.text() == "Recent Projects").menu()
     labels = [a.text() for a in sub.actions() if not a.isSeparator()]
@@ -113,11 +118,6 @@ def test_help_about_triggers_without_error(main_window, monkeypatch) -> None:
     main_window._on_about()
     assert called["title"] == "About OpenFCD"
     assert "OpenFCD" in called["body"]
-
-
-def test_title_bar_does_not_draw_fake_window_controls(qapp) -> None:
-    bar = TitleBarWidget()
-    assert bar._right_controls == []
 
 
 def test_title_bar_menu_labels_are_transparent(qapp) -> None:

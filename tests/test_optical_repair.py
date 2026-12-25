@@ -1,21 +1,18 @@
 """Tests for _repair_optical_config — auto-repair of old projects with missing layers."""
+
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from datetime import datetime, timezone
 
-import pytest
-
-from openfcd.io.project import OpticalLayer
-from openfcd.io.project import ProjectModel
-from openfcd.io.store import FileSessionStore
 from openfcd.gui.controllers.session_controller import SessionController
 from openfcd.gui.mainwindow import (
     _apply_optical_preset,
     _apply_optical_preset_with_dimensions,
     _repair_optical_config,
 )
+from openfcd.io.project import OpticalLayer
+from openfcd.io.store import FileSessionStore
 
 
 def _make_mock_project(preset: str, layers: list) -> tuple[FileSessionStore, SessionController]:

@@ -1,7 +1,6 @@
 """Tests for openfcd.geometry.optical — get_default_layers helper."""
-from __future__ import annotations
 
-import pytest
+from __future__ import annotations
 
 from openfcd.geometry.optical import get_default_layers
 from openfcd.io.project import OpticalLayer

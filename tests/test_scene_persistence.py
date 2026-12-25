@@ -1,12 +1,11 @@
 """End-to-end test: new project → add 2 scenes → save → reopen → scenes still there."""
+
 from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
-from openfcd.io.store import FileSessionStore
 from openfcd.io.scene import SceneSpec, SceneType
+from openfcd.io.store import FileSessionStore
 
 
 def _make_store(tmp: Path) -> FileSessionStore:
@@ -17,7 +16,7 @@ def _make_store(tmp: Path) -> FileSessionStore:
 def test_add_and_save_and_reload_scenes(tmp_path):
     store = _make_store(tmp_path)
     s1 = SceneSpec(id="s1", name="Wake η", type=SceneType.ETA_MAP, frame_indices=[0, 1, 2])
-    s2 = SceneSpec(id="s2", name="RMS",    type=SceneType.RMS,     frame_indices=[0, 1])
+    s2 = SceneSpec(id="s2", name="RMS", type=SceneType.RMS, frame_indices=[0, 1])
     store.add_scene(s1)
     store.add_scene(s2)
     store.save()
@@ -47,7 +46,7 @@ def test_scenes_order_preserved_on_reload(tmp_path):
 def test_remove_scene(tmp_path):
     store = _make_store(tmp_path)
     s1 = SceneSpec(id="keep", name="keep", type=SceneType.ETA_MAP)
-    s2 = SceneSpec(id="del",  name="del",  type=SceneType.RMS)
+    s2 = SceneSpec(id="del", name="del", type=SceneType.RMS)
     store.add_scene(s1)
     store.add_scene(s2)
     store.save()

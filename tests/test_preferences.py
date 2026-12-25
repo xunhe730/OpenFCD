@@ -1,4 +1,5 @@
 """Tests for UserPrefs persistence layer."""
+
 from __future__ import annotations
 
 from openfcd.gui.preferences import UserPrefs

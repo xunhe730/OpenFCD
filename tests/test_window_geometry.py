@@ -1,8 +1,9 @@
-"""Tests for MainWindow window geometry memory — AC-1 through AC-8.
+"""Tests for MainWindow window geometry memory.
 
 All Qt-widget tests rely on ``QT_QPA_PLATFORM=offscreen`` set in conftest.py
 and the session-scoped ``qapp`` fixture.  Pure-UserPrefs tests need no Qt at all.
 """
+
 from __future__ import annotations
 
 import pytest
@@ -10,8 +11,8 @@ from PyQt6.QtWidgets import QApplication
 
 from openfcd.gui.preferences import UserPrefs, reset_prefs_singleton
 
+# helpers
 
-# ── helpers ───────────────────────────────────────────────────────────────────
 
 def _make_window(prefs: UserPrefs, monkeypatch):
     """Instantiate MainWindow with injected prefs (patches module-level get_prefs)."""
@@ -24,13 +25,14 @@ def _make_window(prefs: UserPrefs, monkeypatch):
     return MainWindow()
 
 
-def _available(win) -> "QRect":  # noqa: F821
+def _available(win) -> QRect:  # noqa: F821
     from PyQt6.QtGui import QGuiApplication
 
     return (win.screen() or QGuiApplication.primaryScreen()).availableGeometry()
 
 
-# ── Pure UserPrefs tests (no Qt widgets required) ─────────────────────────────
+# Pure UserPrefs tests (no Qt widgets required)
+
 
 def test_userprefs_geometry_round_trip() -> None:
     """Write arbitrary bytes, read them back unchanged — pure dict backend."""
@@ -41,7 +43,7 @@ def test_userprefs_geometry_round_trip() -> None:
 
 
 def test_userprefs_reset_clears_geometry() -> None:
-    """AC-8: reset() must restore all three geometry fields to empty bytes."""
+    """reset() must restore all three geometry fields to empty bytes."""
     prefs = UserPrefs(backend={})
     prefs.window_geometry = b"some bytes"
     prefs.window_state = b"more bytes"
@@ -54,10 +56,11 @@ def test_userprefs_reset_clears_geometry() -> None:
     assert prefs.splitter_state == b""
 
 
-# ── MainWindow geometry tests (require offscreen QApplication) ─────────────────
+# MainWindow geometry tests (require offscreen QApplication)
+
 
 def test_first_launch_fits_screen(qapp, monkeypatch) -> None:
-    """AC-1: Fresh prefs → window ≤ 90 % of available screen AND ≤ 1400×900."""
+    """Fresh prefs → window ≤ 90 % of available screen AND ≤ 1400×900."""
     prefs = UserPrefs(backend={})  # window_geometry == b""
     win = _make_window(prefs, monkeypatch)
     try:
@@ -81,7 +84,7 @@ def test_first_launch_fits_screen(qapp, monkeypatch) -> None:
 
 
 def test_first_launch_centered(qapp, monkeypatch) -> None:
-    """AC-2: First launch centers the window within availableGeometry (±2 px)."""
+    """First launch centers the window within availableGeometry (±2 px)."""
     prefs = UserPrefs(backend={})
     win = _make_window(prefs, monkeypatch)
     try:
@@ -95,18 +98,14 @@ def test_first_launch_centered(qapp, monkeypatch) -> None:
         avail_cx = avail.x() + avail.width() // 2
         avail_cy = avail.y() + avail.height() // 2
 
-        assert abs(win_cx - avail_cx) <= 2, (
-            f"Center X mismatch: window={win_cx}, screen={avail_cx}"
-        )
-        assert abs(win_cy - avail_cy) <= 2, (
-            f"Center Y mismatch: window={win_cy}, screen={avail_cy}"
-        )
+        assert abs(win_cx - avail_cx) <= 2, f"Center X mismatch: window={win_cx}, screen={avail_cx}"
+        assert abs(win_cy - avail_cy) <= 2, f"Center Y mismatch: window={win_cy}, screen={avail_cy}"
     finally:
         win.close()
 
 
 def test_geometry_persisted_on_close(qapp, monkeypatch) -> None:
-    """AC-3: After close, prefs.window_geometry / window_state / splitter_state are non-empty."""
+    """After close, prefs.window_geometry / window_state / splitter_state are non-empty."""
     backend: dict = {}
     prefs = UserPrefs(backend=backend)
     win = _make_window(prefs, monkeypatch)
@@ -123,10 +122,10 @@ def test_geometry_persisted_on_close(qapp, monkeypatch) -> None:
 
 
 def test_geometry_round_trip(qapp, monkeypatch) -> None:
-    """AC-4: Saved geometry is faithfully restored in a fresh window (±2 px).
+    """Saved geometry is faithfully restored in a fresh window (±2 px).
 
-    We pick target dimensions as 60 % of the available screen so the clamp
-    in _clamp_to_available_screen never fires and the round-trip is clean.
+    The target is 60 % of the available screen so that
+    _clamp_to_available_screen leaves it unchanged.
     """
     backend: dict = {}
 
@@ -161,7 +160,7 @@ def test_geometry_round_trip(qapp, monkeypatch) -> None:
 
 
 def test_clamp_offscreen_geometry(qapp, monkeypatch) -> None:
-    """AC-5: Geometry saved at (5000, 5000) is clamped back into availableGeometry on restore."""
+    """Geometry saved at (5000, 5000) is clamped back into availableGeometry on restore."""
     backend: dict = {}
 
     # Build a valid geometry blob by positioning a throwaway window offscreen
@@ -200,7 +199,7 @@ def test_clamp_offscreen_geometry(qapp, monkeypatch) -> None:
 
 
 def test_corrupt_bytes_fallback(qapp, monkeypatch) -> None:
-    """AC-6: Corrupt geometry bytes → no crash, window falls back to first-launch sizing."""
+    """Corrupt geometry bytes → no crash, window falls back to first-launch sizing."""
     prefs = UserPrefs(backend={})
     prefs.window_geometry = b"garbage_not_a_valid_qbytearray"
 
@@ -216,15 +215,14 @@ def test_corrupt_bytes_fallback(qapp, monkeypatch) -> None:
 
 
 def test_no_resize_after_stack_switch(qapp, monkeypatch) -> None:
-    """AC-7: Switching _center_stack to SceneContainer (index 3) must not change window geometry."""
+    """Switching _center_stack to SceneContainer must not change window geometry."""
     prefs = UserPrefs(backend={})
     win = _make_window(prefs, monkeypatch)
     try:
         QApplication.processEvents()
         before = win.geometry()
 
-        # Switch to SceneContainer (index 3) — was the resize offender before CompactCanvas
-        win._center_stack.setCurrentIndex(3)
+        win._center_stack.setCurrentWidget(win._scene_container)
         QApplication.processEvents()
 
         after = win.geometry()

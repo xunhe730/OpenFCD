@@ -1,4 +1,5 @@
-"""Tests for openfcd/cli/cmd_postprocess.py — postprocess_cmd (v2)."""
+"""Tests for openfcd/cli/cmd_postprocess.py — postprocess_cmd."""
+
 from __future__ import annotations
 
 import hashlib
@@ -6,31 +7,25 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import click
 import h5py
 import numpy as np
 import pytest
+import typer
 
-from openfcd.cli.cmd_postprocess import _copy_skipping_wave_stats, postprocess_cmd
+from openfcd.cli.cmd_postprocess import postprocess_cmd
 from openfcd.io.annotation import (
     AnnotationSchema,
     ProfileLineData,
     WaveSegment,
     WaveStatsConfig,
+)
+from openfcd.io.annotation import (
     save as save_annotation,
 )
 from openfcd.io.result import HDF5ResultStore
 from openfcd.io.store import FileSessionStore
 
-
-def _exit_code(exc) -> int:
-    val = exc.value
-    if isinstance(val, SystemExit):
-        return int(val.code)
-    return int(val.exit_code)
-
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# Helpers
 
 
 H, W = 60, 200
@@ -93,27 +88,14 @@ def _build_project(tmp_path: Path, annotation: AnnotationSchema) -> Path:
         data={"eta_mean": np.zeros((H, W))},
         meta={"pixel_per_mm_median": PX_PER_MM},
     )
-    # Seed wave_stats with v2 layout — a single bogus segment to confirm it gets replaced
-    store.write_wave_stats(
-        "test",
-        [
-            {
-                "segment_idx": 0,
-                "s_lo_mm": 0.0,
-                "s_hi_mm": 1.0,
-                "label": "stale",
-                "color": "#000000",
-                "visible": True,
-                "wavelength_mm": np.array([1.0, 1.0]),
-                "wavenumber_per_mm": np.array([1.0, 1.0]),
-                "peaks": {},
-                "troughs": {},
-                "heights": {},
-            }
-        ],
-        attrs={"schema_version": 2, "prominence_k": 0.15},
-    )
     store.close()
+    # Seed wave_stats in the schema version 2 layout; the bogus segment must be replaced
+    with h5py.File(h5_path, "a") as f:
+        wave_stats = f.create_group("batches/test/wave_stats")
+        wave_stats.attrs.update({"schema_version": 2, "prominence_k": 0.15})
+        segment = wave_stats.create_group("segments/0000")
+        segment.attrs.update({"s_lo_mm": 0.0, "s_hi_mm": 1.0, "label": "stale"})
+        segment["wavelength_mm"] = np.array([1.0, 1.0])
 
     manifest = {
         "run_id": run_id,
@@ -125,7 +107,7 @@ def _build_project(tmp_path: Path, annotation: AnnotationSchema) -> Path:
     return ofcd
 
 
-# ── Tests ────────────────────────────────────────────────────────────────────
+# Tests
 
 
 class TestPostprocessCmdEndToEnd:
@@ -178,6 +160,7 @@ class TestPostprocessCmdEndToEnd:
         run_dir = ofcd / "runs" / "run-20260101-120000"
         postprocess_cmd(ofcd_path=ofcd, run_id=None)
         assert not (run_dir / "results.h5.tmp").exists()
+        assert not (run_dir / "results.h5.recompute.tmp").exists()
 
     def test_explicit_run_id(self, tmp_path):
         ofcd = _build_project(tmp_path, _make_annotation())
@@ -188,7 +171,7 @@ class TestPostprocessCmdEndToEnd:
             assert "batches/test/wave_stats" in f
 
     def test_empty_frame_is_skipped(self, tmp_path):
-        """Frame without segments must not get a wave_stats group (v3)."""
+        """Frame without segments must not get a wave_stats group."""
         # Only frame 0 has segments; frame 1 should be skipped.
         ann = _make_annotation(frame_ids=(0,))
         ofcd = _build_project(tmp_path, ann)
@@ -207,20 +190,28 @@ class TestPostprocessCmdNoWaveStats:
         h5_path = ofcd / "runs" / "run-20260101-120000" / "results.h5"
         sha_before = _sha256_dataset(h5_path, "batches/test/eta_mean")
 
-        with pytest.raises((SystemExit, click.exceptions.Exit)) as exc_info:
+        with pytest.raises(typer.Exit) as exc_info:
             postprocess_cmd(ofcd_path=ofcd, run_id=None)
 
-        assert _exit_code(exc_info) == 0
+        assert exc_info.value.exit_code == 0
         sha_after = _sha256_dataset(h5_path, "batches/test/eta_mean")
         assert sha_before == sha_after
+
+    def test_no_profile_line_leaves_the_file_untouched(self, tmp_path):
+        ofcd = _build_project(tmp_path, AnnotationSchema(wave_stats=_make_wave_stats_config()))
+        h5_path = ofcd / "runs" / "run-20260101-120000" / "results.h5"
+        before = h5_path.read_bytes()
+        postprocess_cmd(ofcd_path=ofcd, run_id=None)
+        assert h5_path.read_bytes() == before
+        assert not h5_path.with_name(h5_path.name + ".recompute.tmp").exists()
 
 
 class TestPostprocessCmdErrorHandling:
     def test_nonexistent_run_id_exits_nonzero(self, tmp_path):
         ofcd = _build_project(tmp_path, _make_annotation())
-        with pytest.raises((SystemExit, click.exceptions.Exit)) as exc_info:
+        with pytest.raises(typer.Exit) as exc_info:
             postprocess_cmd(ofcd_path=ofcd, run_id="nonexistent-run")
-        assert _exit_code(exc_info) != 0
+        assert exc_info.value.exit_code != 0
 
     def test_copy_error_leaves_original_intact(self, tmp_path):
         ofcd = _build_project(tmp_path, _make_annotation())
@@ -228,7 +219,7 @@ class TestPostprocessCmdErrorHandling:
         sha_before = _sha256_dataset(h5_path, "batches/test/eta_mean")
 
         with patch(
-            "openfcd.cli.cmd_postprocess._copy_skipping_wave_stats",
+            "openfcd.pipeline.wave_stats_pipeline.copy_skipping_wave_stats",
             side_effect=RuntimeError("simulated copy failure"),
         ):
             with pytest.raises((RuntimeError, SystemExit)):
@@ -252,18 +243,19 @@ class TestOpenExistingForAppend:
             "label": "x",
             "color": "#1f77b4",
             "visible": True,
-            "wavelength_mm": np.array([1.0]),
-            "wavenumber_per_mm": np.array([1.0]),
-            "peaks": {0: np.array([[1.0, 2.0]])},
-            "troughs": {},
-            "heights": {},
+            "wavelength_mm": 1.0,
+            "wavenumber_per_mm": 1.0,
+            "peaks": np.array([[1.0, 2.0]]),
+            "troughs": np.empty((0, 2)),
+            "heights": np.empty(0),
         }
-        store.write_wave_stats("b0", [seg_payload], {})
+        payload = {"segments": [seg_payload], "segments_meta_json": "[]"}
+        store.write_wave_stats_per_frame("b0", {0: payload}, {})
         store.close()
 
         with h5py.File(h5_path, "r") as f:
             assert "batches/b0/frames/0" in f
-            assert "batches/b0/wave_stats/segments/0000" in f
+            assert "batches/b0/wave_stats/frame_0/segments/0000" in f
 
     def test_close_does_not_rename_or_delete(self, tmp_path):
         h5_path = tmp_path / "original.h5"

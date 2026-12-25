@@ -1,4 +1,5 @@
-"""SceneContainer: routes scene type → dedicated view widget."""
+"""Container that routes each scene type to its view widget."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,17 +11,13 @@ from openfcd.gui.scenes.scene_view_placeholder import SceneViewPlaceholder
 
 
 class SceneContainer(QWidget):
-    """Center-stack widget that holds all scene view types."""
+    """Stack of scene views; the type-specific ones are created on first use."""
 
     scene_changed = pyqtSignal(object)
 
-    _IDX_PLACEHOLDER = 0
-    _IDX_ETA_MAP = 1
-    _IDX_PROFILE = 2
-    _IDX_RMS = 3
-
     def __init__(self, parent=None, session_controller=None) -> None:
         super().__init__(parent)
+        self._session_controller = session_controller
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -28,45 +25,77 @@ class SceneContainer(QWidget):
         layout.addWidget(self._stack, 1)
 
         self._placeholder = SceneViewPlaceholder()
-        self._stack.addWidget(self._placeholder)  # 0
+        self._stack.addWidget(self._placeholder)
 
-        from openfcd.gui.scenes.eta_map_scene import EtaMapSceneView
-        self._eta_map_view = EtaMapSceneView()
-        self._stack.addWidget(self._eta_map_view)  # 1
+        self._eta_map_view = None
+        self._profile_view = None
+        self._rms_view = None
+        self._scene_id: str | None = None
 
-        from openfcd.gui.scenes.profile_scene import ProfileSceneView
-        # Borrow the live in-memory annotation from SessionController so that
-        # in-memory edits (segments, profile_line) survive scene re-entry —
-        # otherwise _load_eta_frames would re-read a stale annotation from
-        # disk and clobber them. See `.omc/plans/wave-stats-scene-switch-rootcause.md`.
-        self._profile_view = ProfileSceneView(session_controller=session_controller)
-        self._profile_view.scene_changed.connect(self.scene_changed.emit)
-        self._stack.addWidget(self._profile_view)  # 2
+    def _ensure_eta_map_view(self):
+        if self._eta_map_view is None:
+            from openfcd.gui.scenes.eta_map_scene import EtaMapSceneView
 
-        from openfcd.gui.scenes.rms_scene import RmsSceneView
-        self._rms_view = RmsSceneView()
-        self._rms_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._stack.addWidget(self._rms_view)  # 3
+            self._eta_map_view = EtaMapSceneView()
+            self._stack.addWidget(self._eta_map_view)
+        return self._eta_map_view
+
+    def _ensure_profile_view(self):
+        if self._profile_view is None:
+            # The session's in-memory annotation keeps unsaved edits across scene
+            # switches; reading it from disk would discard them.
+            from openfcd.gui.scenes.profile_scene import ProfileSceneView
+
+            self._profile_view = ProfileSceneView(session_controller=self._session_controller)
+            self._profile_view.scene_changed.connect(self.scene_changed.emit)
+            self._stack.addWidget(self._profile_view)
+        return self._profile_view
+
+    def _ensure_rms_view(self):
+        if self._rms_view is None:
+            from openfcd.gui.scenes.rms_scene import RmsSceneView
+
+            self._rms_view = RmsSceneView()
+            self._rms_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self._stack.addWidget(self._rms_view)
+        return self._rms_view
+
+    def _show_widget(self, widget: QWidget) -> None:
+        self._stack.setCurrentWidget(widget)
 
     def show_scene(self, spec, project_path: Path, slider_pos: int | None = None) -> None:
+        """Load ``spec`` into the view for its type, or show the placeholder.
+
+        ``slider_pos`` is the initial frame slider position. A scene that is already
+        shown keeps its current position.
+        """
         from openfcd.io.scene import SceneType
+
+        scene_id = None if spec is None else spec.id
+        if scene_id is not None and scene_id == self._scene_id:
+            shown_pos = self.current_slider_value()
+            slider_pos = slider_pos if shown_pos is None else shown_pos
+        self._scene_id = scene_id
         if spec is None:
             self._placeholder.set_scene("—", "—", "No scene selected", 0)
-            self._stack.setCurrentIndex(self._IDX_PLACEHOLDER)
+            self._show_widget(self._placeholder)
             return
         if spec.type == SceneType.ETA_MAP:
-            self._eta_map_view.load(spec, project_path)
-            self._stack.setCurrentIndex(self._IDX_ETA_MAP)
+            view = self._ensure_eta_map_view()
+            view.load(spec, project_path, slider_pos)
+            self._show_widget(view)
         elif spec.type == SceneType.PROFILE:
-            self._profile_view.set_preferred_frame_pos(slider_pos)
-            self._profile_view.load(spec, project_path)
-            self._stack.setCurrentIndex(self._IDX_PROFILE)
+            view = self._ensure_profile_view()
+            view.set_preferred_frame_pos(slider_pos)
+            view.load(spec, project_path)
+            self._show_widget(view)
         elif spec.type == SceneType.RMS:
-            self._rms_view.load(spec, project_path)
-            self._stack.setCurrentIndex(self._IDX_RMS)
+            view = self._ensure_rms_view()
+            view.load(spec, project_path)
+            self._show_widget(view)
         else:
             self._placeholder.set_scene(spec.id, spec.type, spec.name, len(spec.frame_indices))
-            self._stack.setCurrentIndex(self._IDX_PLACEHOLDER)
+            self._show_widget(self._placeholder)
 
     def apply_viz(self, params: dict) -> None:
         current = self._stack.currentWidget()

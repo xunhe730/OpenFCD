@@ -1,18 +1,19 @@
 """Tests for workers parsing in MainWindow._on_run()."""
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 import pytest
 from skimage.io import imsave
 
-from openfcd.cli.cmd_run import ComputeStage, PreprocessStage
 from openfcd.gui.mainwindow import MainWindow, _parse_workers_value
-from openfcd.io.result import HDF5ResultStore
 from openfcd.io.project import ProjectModel
+from openfcd.io.result import HDF5ResultStore
 from openfcd.pipeline.base import CancelledError, CancelToken
+from openfcd.pipeline.stages import ComputeStage, PreprocessStage
 
 
 def test_parse_workers_auto() -> None:
@@ -92,7 +93,7 @@ def _make_project(tmp_path: Path, n_frames: int = 5) -> tuple[ProjectModel, Path
     proj = ProjectModel(
         format_version=0,
         name="override",
-        created=datetime.now(timezone.utc).isoformat(),
+        created=datetime.now(UTC).isoformat(),
         geometry={
             "pattern_period_mm": 1.2,
             "optical_stack": {
@@ -228,19 +229,26 @@ def test_run_finished_maps_results_by_frame_path(tmp_path: Path) -> None:
         project_path = project_dir
         scenes = []
 
+        has_project = False
+
         def refresh_scenes(self, _run_id: str) -> None:
             pass
 
-    class _SimTree:
-        def populate_scenes(self, *_args, **_kwargs) -> None:
+        def save(self) -> None:
             pass
 
-    class _RmsView:
-        _cached_spec_id = None
-        _cached_rms = None
+        def add_scene(self, _spec) -> None:
+            pass
 
-    class _SceneContainer:
-        _rms_view = _RmsView()
+    class _SimTree:
+        def currentItem(self) -> None:
+            return None
+
+        def populate_runs(self, *_args, **_kwargs) -> None:
+            pass
+
+        def populate_scenes(self, *_args, **_kwargs) -> None:
+            pass
 
     class _StatusBar:
         def hide_progress(self) -> None:
@@ -270,12 +278,6 @@ def test_run_finished_maps_results_by_frame_path(tmp_path: Path) -> None:
             self.shown = None
             self.cleared = False
 
-        def set_preview_toggle_visible(self, *_args, **_kwargs) -> None:
-            pass
-
-        def set_preview_mode(self, *_args, **_kwargs) -> None:
-            pass
-
         def show_eta_overlay(self, eta, **_kwargs) -> None:
             self.shown = np.asarray(eta)
 
@@ -289,7 +291,6 @@ def test_run_finished_maps_results_by_frame_path(tmp_path: Path) -> None:
     window = MainWindow.__new__(MainWindow)
     window._session = _Session()
     window._sim_tree = _SimTree()
-    window._scene_container = _SceneContainer()
     window._status_bar = _StatusBar()
     window._toolbar = _Toolbar()
     window._preview = _Preview()

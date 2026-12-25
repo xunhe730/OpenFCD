@@ -1,6 +1,9 @@
 """FramePickerDialog must hide / lock disabled frames out of selection."""
+
 from __future__ import annotations
+
 import os
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest

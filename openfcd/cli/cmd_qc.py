@@ -1,3 +1,5 @@
+"""Implementation of the QC summary, noise floor and sensitivity commands."""
+
 from __future__ import annotations
 
 import json
@@ -6,7 +8,7 @@ from pathlib import Path
 import typer
 
 from openfcd.io.result import HDF5ResultStore
-from openfcd.io.store import FileSessionStore
+from openfcd.io.store import FileSessionStore, validate_run_id
 from openfcd.pipeline.qc import (
     eta_noise_summary,
     parameter_sensitivity_report,
@@ -16,15 +18,42 @@ from openfcd.pipeline.qc import (
 
 
 def _latest_run_id(store: FileSessionStore) -> str:
-    runs = store.list_runs()
-    if not runs:
-        raise RuntimeError("no runs found")
-    return str(runs[-1]["run_id"])
+    run_id = store.latest_run_id()
+    if run_id is None:
+        raise RuntimeError("no run has results")
+    return run_id
 
 
-def _open_results(project_path: Path, run: str | None) -> tuple[FileSessionStore, HDF5ResultStore, str]:
+def _computed_frames(results: HDF5ResultStore) -> list[int]:
+    """Return the frames that have a height field, or raise if there is none."""
+    frame_ids = [
+        frame_id
+        for frame_id in results.list_frames("default")
+        if results.read_frame_attrs("default", frame_id).get("status") != "error"
+    ]
+    if not frame_ids:
+        raise RuntimeError("no frame results found")
+    return frame_ids
+
+
+def _selected_frame(results: HDF5ResultStore, frame: int | None) -> int:
+    """Return ``frame``, by default the first one, if it has a height field."""
+    computed = _computed_frames(results)
+    if frame is None:
+        return computed[0]
+    if frame in computed:
+        return frame
+    if frame in results.list_frames("default"):
+        reason = results.read_frame_attrs("default", frame).get("message")
+        raise RuntimeError(f"frame {frame} has no height field: {reason}")
+    raise RuntimeError(f"frame {frame} is not part of the run")
+
+
+def _open_results(
+    project_path: Path, run: str | None
+) -> tuple[FileSessionStore, HDF5ResultStore, str]:
     store = FileSessionStore.open(project_path, read_only=True)
-    run_id = run or _latest_run_id(store)
+    run_id = validate_run_id(run or _latest_run_id(store))
     h5_path = store._dir / "runs" / run_id / "results.h5"
     if not h5_path.exists():
         store.close()
@@ -42,6 +71,7 @@ def _frame_image(store: FileSessionStore, results: HDF5ResultStore, frame_id: in
     if not path.exists():
         return None
     from openfcd.pipeline.compute import load_gray
+
     return load_gray(path)
 
 
@@ -53,12 +83,10 @@ def qc_summary_cmd(
     output_dir: Path | None,
     all_frames: bool,
 ) -> None:
+    """Render QC summary figures for one frame, or all computed frames, of a run."""
     store, results, run_id = _open_results(project_path, run)
     try:
-        frame_ids = results.list_frames("default")
-        if not frame_ids:
-            raise RuntimeError("no frame results found")
-        selected = frame_ids if all_frames else [frame if frame is not None else frame_ids[0]]
+        selected = _computed_frames(results) if all_frames else [_selected_frame(results, frame)]
         if all_frames:
             out_dir = output_dir or (store._dir / "runs" / run_id / "qc")
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -70,7 +98,9 @@ def qc_summary_cmd(
                     out_dir / f"frame_{fid:06d}_qc.png",
                     image=_frame_image(store, results, fid),
                 )
-            typer.echo(json.dumps({"run_id": run_id, "frames": selected, "output_dir": str(out_dir)}))
+            typer.echo(
+                json.dumps({"run_id": run_id, "frames": selected, "output_dir": str(out_dir)})
+            )
         else:
             out = output or (store._dir / "runs" / run_id / f"frame_{selected[0]:06d}_qc.png")
             save_qc_summary_figure(
@@ -95,11 +125,19 @@ def noise_floor_cmd(
     hdf5_output: Path | None,
     from_run: str | None,
 ) -> None:
+    """Write noise statistics of a flat-water run, which is computed unless ``from_run`` is set."""
     if from_run is None:
         from openfcd.cli.cmd_run import run_cmd
+
         run_id = run_id or "flat-water-noise"
         try:
-            run_cmd(project_path=project_path, workers=workers, frames=frames, run_id=run_id, json_output=False)
+            run_cmd(
+                project_path=project_path,
+                workers=workers,
+                frames=frames,
+                run_id=run_id,
+                json_output=False,
+            )
         except typer.Exit as exc:
             if exc.exit_code != 0:
                 raise
@@ -124,12 +162,10 @@ def sensitivity_cmd(
     frame: int | None,
     output: Path | None,
 ) -> None:
+    """Write the calibration sensitivity report of one frame as JSON."""
     store, results, run_id = _open_results(project_path, run)
     try:
-        frame_ids = results.list_frames("default")
-        if not frame_ids:
-            raise RuntimeError("no frame results found")
-        fid = frame if frame is not None else frame_ids[0]
+        fid = _selected_frame(results, frame)
         report = parameter_sensitivity_report(
             results.read_frame("default", fid),
             results.read_frame_attrs("default", fid),

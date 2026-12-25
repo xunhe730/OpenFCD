@@ -1,11 +1,7 @@
-"""Scene persistence model and I/O stubs.
+"""Saved GUI scenes, one JSON file each."""
 
-SceneSpec is the single source of truth for what a Scene is.
-load_scenes / save_scene / delete_scene provide atomic JSON persistence.
-"""
 from __future__ import annotations
 
-import json
 import logging
 from enum import StrEnum
 from pathlib import Path
@@ -19,7 +15,7 @@ _log = logging.getLogger(__name__)
 class SceneType(StrEnum):
     ETA_MAP = "eta_map"
     PROFILE = "profile"
-    RMS     = "rms"
+    RMS = "rms"
 
 
 class ProfileLine(BaseModel):
@@ -28,7 +24,7 @@ class ProfileLine(BaseModel):
 
 
 class SceneSpec(BaseModel):
-    model_config = {"extra": "ignore"}   # forward-compat: ignore unknown fields
+    model_config = {"extra": "ignore"}  # tolerate fields from newer versions
 
     id: str
     name: str
@@ -40,10 +36,8 @@ class SceneSpec(BaseModel):
     run_id: str | None = None
 
 
-# ── I/O ───────────────────────────────────────────────────────────
-
 def load_scenes(scenes_dir: Path) -> list[SceneSpec]:
-    """Load all SceneSpec from scenes_dir/*.json. Tolerates corrupt files."""
+    """Load every scene in ``scenes_dir``, skipping unreadable files with a warning."""
     if not scenes_dir.is_dir():
         return []
     specs = []
@@ -57,7 +51,7 @@ def load_scenes(scenes_dir: Path) -> list[SceneSpec]:
 
 
 def save_scene(spec: SceneSpec, scenes_dir: Path) -> Path:
-    """Persist spec to scenes_dir/{spec.id}.json (atomic write)."""
+    """Atomically write ``<scenes_dir>/<spec.id>.json`` and return its path."""
     scenes_dir.mkdir(parents=True, exist_ok=True)
     target = scenes_dir / f"{spec.id}.json"
     tmp = target.with_suffix(".json.tmp")
@@ -67,6 +61,6 @@ def save_scene(spec: SceneSpec, scenes_dir: Path) -> Path:
 
 
 def delete_scene(scene_id: str, scenes_dir: Path) -> None:
-    """Remove scenes_dir/{scene_id}.json. Silent if not found."""
+    """Delete a scene file if it exists."""
     p = scenes_dir / f"{scene_id}.json"
     p.unlink(missing_ok=True)

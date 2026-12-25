@@ -1,15 +1,16 @@
 """Integration tests for the openfcd CLI."""
+
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from openfcd.cli import app
-from openfcd.pipeline.base import Stage, StageEvent, CancelToken
+from openfcd.io.project import ProjectModel
+from tests.checkerboard_project import write_checkerboard_project
 
 runner = CliRunner()
 
@@ -17,6 +18,7 @@ runner = CliRunner()
 def _write_minimal_project(dir_path: Path, name: str = "test-project") -> Path:
     """Create a minimal valid project.yaml in dir_path."""
     import io
+
     from ruamel.yaml import YAML
 
     data = {
@@ -59,21 +61,20 @@ def _write_invalid_project(dir_path: Path) -> Path:
     return dir_path / "project.yaml"
 
 
-# ---------------------------------------------------------------------------
 # Test 1: version
-# ---------------------------------------------------------------------------
+
 
 def test_version() -> None:
     """`openfcd version` prints the package __version__."""
     import openfcd
+
     result = runner.invoke(app, ["version"])
     assert result.exit_code == 0
     assert openfcd.__version__ in result.output
 
 
-# ---------------------------------------------------------------------------
 # Test 2: validate valid project
-# ---------------------------------------------------------------------------
+
 
 def test_validate_valid(tmp_path: Path) -> None:
     """`openfcd validate` exits 0 for a valid project."""
@@ -83,9 +84,8 @@ def test_validate_valid(tmp_path: Path) -> None:
     assert "valid" in result.output.lower()
 
 
-# ---------------------------------------------------------------------------
 # Test 3: validate invalid project
-# ---------------------------------------------------------------------------
+
 
 def test_validate_invalid(tmp_path: Path) -> None:
     """`openfcd validate` exits 2 for an invalid project."""
@@ -94,9 +94,8 @@ def test_validate_invalid(tmp_path: Path) -> None:
     assert result.exit_code == 2
 
 
-# ---------------------------------------------------------------------------
 # Test 4: project info
-# ---------------------------------------------------------------------------
+
 
 def test_project_info(tmp_path: Path) -> None:
     """`openfcd project info` prints project name."""
@@ -109,6 +108,7 @@ def test_project_info(tmp_path: Path) -> None:
 def test_replay_figure_writes_png(tmp_path: Path) -> None:
     """`openfcd replay --figure` renders a registered figure."""
     import numpy as np
+
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.store import FileSessionStore
 
@@ -118,13 +118,22 @@ def test_replay_figure_writes_png(tmp_path: Path) -> None:
     store.close()
     run_dir = project_dir / "runs" / "run-test"
     results = HDF5ResultStore.open(run_dir / "results.h5", "w")
-    results.write_batch("default", {"eta_mean": np.ones((8, 8))}, {"status": "ok"})
+    results.write_frame("default", 0, np.ones((8, 8)), {"status": "ok"})
     results.close()
 
     out = tmp_path / "eta.png"
     result = runner.invoke(
         app,
-        ["replay", str(project_dir), "--run", "run-test", "--figure", "eta_heatmap", "--output", str(out)],
+        [
+            "replay",
+            str(project_dir),
+            "--run",
+            "run-test",
+            "--figure",
+            "eta_heatmap",
+            "--output",
+            str(out),
+        ],
     )
     assert result.exit_code == 0, result.output
     assert out.exists()
@@ -133,6 +142,7 @@ def test_replay_figure_writes_png(tmp_path: Path) -> None:
 
 def test_profile_replay_context_is_run_safe_and_deterministic(tmp_path: Path) -> None:
     import numpy as np
+
     from openfcd.cli.cmd_replay import _profile_replay_context
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.scene import ProfileLine, SceneSpec, SceneType
@@ -170,7 +180,9 @@ def test_profile_replay_context_is_run_safe_and_deterministic(tmp_path: Path) ->
     store.close()
     run_dir = project_dir / "runs" / "run-test"
     results = HDF5ResultStore.open(run_dir / "results.h5", "w")
-    results.write_frame("default", 1, np.ones((8, 8)), {"status": "ok", "frame_path": "Img000001.png"})
+    results.write_frame(
+        "default", 1, np.ones((8, 8)), {"status": "ok", "frame_path": "Img000001.png"}
+    )
     results.write_frame(
         "default",
         2,
@@ -202,6 +214,7 @@ def test_profile_replay_context_is_run_safe_and_deterministic(tmp_path: Path) ->
 
 def test_profile_replay_context_empty_when_no_eligible_scene(tmp_path: Path) -> None:
     import numpy as np
+
     from openfcd.cli.cmd_replay import _profile_replay_context
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.store import FileSessionStore
@@ -230,8 +243,8 @@ def test_profile_replay_context_empty_when_no_eligible_scene(tmp_path: Path) -> 
 
 
 def test_run_manifest_uses_frame_calibrations(tmp_path: Path) -> None:
-    from openfcd.cli.cmd_run import build_run_manifest
     from openfcd.io.store import FileSessionStore
+    from openfcd.pipeline.summaries import build_run_manifest
 
     project_dir = tmp_path / "manifest.ofcd"
     store = FileSessionStore.new(project_dir, "manifest")
@@ -272,8 +285,8 @@ def test_run_manifest_uses_frame_calibrations(tmp_path: Path) -> None:
 
 
 def test_run_manifest_missing_calibration_does_not_fake_median(tmp_path: Path) -> None:
-    from openfcd.cli.cmd_run import build_run_manifest
     from openfcd.io.store import FileSessionStore
+    from openfcd.pipeline.summaries import build_run_manifest
 
     project_dir = tmp_path / "manifest-missing.ofcd"
     store = FileSessionStore.new(project_dir, "manifest-missing")
@@ -287,7 +300,7 @@ def test_run_manifest_missing_calibration_does_not_fake_median(tmp_path: Path) -
 
 
 def test_batch_calibration_meta_uses_successful_frames_only() -> None:
-    from openfcd.cli.cmd_run import _batch_calibration_meta
+    from openfcd.pipeline.summaries import _batch_calibration_meta
 
     meta = _batch_calibration_meta(
         [
@@ -316,12 +329,15 @@ def test_batch_calibration_meta_uses_successful_frames_only() -> None:
     assert json.loads(meta["calibration_json"])["n_calibrated_frames"] == 2
 
 
-def test_compute_stage_writes_frame_calibration_attrs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compute_stage_writes_frame_calibration_attrs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import numpy as np
-    from openfcd.cli.cmd_run import ComputeStage
+
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.store import FileSessionStore
     from openfcd.pipeline.frame import FrameResult
+    from openfcd.pipeline.stages import ComputeStage
 
     project_dir = tmp_path / "compute-stage.ofcd"
     store = FileSessionStore.new(project_dir, "compute-stage")
@@ -376,9 +392,11 @@ def test_compute_stage_writes_frame_calibration_attrs(tmp_path: Path, monkeypatc
     # Use a real tiny image so load_gray succeeds via build_frame_inputs
     img_path = tmp_path / "Img000001.png"
     from skimage.io import imsave
+
     imsave(str(img_path), np.ones((4, 4), dtype=np.uint8) * 128)
 
     from openfcd.pipeline.compute import GeomParams
+
     geom = GeomParams(pattern_period_mm=1.2, alpha=0.25, h_p_eff_mm=14.0)
 
     ctx = {
@@ -404,7 +422,10 @@ def test_compute_stage_writes_frame_calibration_attrs(tmp_path: Path, monkeypatc
     assert attrs["pixel_per_mm"] == 8.0
     assert attrs["eta_unit"] == "mm"
     assert attrs["checker_cell_mm"] == 1.2
-    assert attrs["checker_cell_semantics"] == "single checker cell side length, not full black-white cycle"
+    assert (
+        attrs["checker_cell_semantics"]
+        == "single checker cell side length, not full black-white cycle"
+    )
     assert attrs["carrier_amp_median"] == 3.0
     assert attrs["poisson_residual_rms"] == 0.0
     assert attrs["curl_inconsistency_rms"] == 0.0
@@ -418,6 +439,7 @@ def test_compute_stage_writes_frame_calibration_attrs(tmp_path: Path, monkeypatc
 
 def test_qc_cli_commands_write_reports(tmp_path: Path) -> None:
     import numpy as np
+
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.store import FileSessionStore
 
@@ -454,7 +476,16 @@ def test_qc_cli_commands_write_reports(tmp_path: Path) -> None:
     qc_png = tmp_path / "qc.png"
     result = runner.invoke(
         app,
-        ["qc-summary", str(project_dir), "--run", "run-test", "--frame", "0", "--output", str(qc_png)],
+        [
+            "qc-summary",
+            str(project_dir),
+            "--run",
+            "run-test",
+            "--frame",
+            "0",
+            "--output",
+            str(qc_png),
+        ],
     )
     assert result.exit_code == 0, result.output
     assert qc_png.exists()
@@ -471,7 +502,16 @@ def test_qc_cli_commands_write_reports(tmp_path: Path) -> None:
     sens_json = tmp_path / "sensitivity.json"
     result = runner.invoke(
         app,
-        ["sensitivity", str(project_dir), "--run", "run-test", "--frame", "0", "--output", str(sens_json)],
+        [
+            "sensitivity",
+            str(project_dir),
+            "--run",
+            "run-test",
+            "--frame",
+            "0",
+            "--output",
+            str(sens_json),
+        ],
     )
     assert result.exit_code == 0, result.output
     report = json.loads(sens_json.read_text())
@@ -479,134 +519,41 @@ def test_qc_cli_commands_write_reports(tmp_path: Path) -> None:
     assert report["perturbations"]
 
 
-# ---------------------------------------------------------------------------
 # Test 5: run --json produces valid JSON lines
-# ---------------------------------------------------------------------------
 
-def test_run_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`openfcd run --json` produces valid JSON lines with run_id."""
-    _write_minimal_project(tmp_path)
 
-    # Create a dummy stage that yields a few events
-    class DummyStage(Stage):
-        name: str = "dummy"
+def test_run_json(tmp_path: Path) -> None:
+    """`openfcd run --json` computes the frames and prints one JSON object per event."""
+    project_dir = write_checkerboard_project(tmp_path, n_frames=2)
 
-        def run(
-            self, ctx: dict, cancel: CancelToken | None = None
-        ) -> Iterator[StageEvent]:
-            run_id = ctx.get("run_id", "test-run")
-            yield StageEvent(
-                kind="start", stage="preprocess", batch=None, frame_idx=None,
-                substage=None, progress=0.0, total=None, completed=None,
-                metrics={}, run_id=run_id,
-            )
-            yield StageEvent(
-                kind="finish", stage="preprocess", batch=None, frame_idx=None,
-                substage=None, progress=1.0, total=0, completed=0,
-                metrics={"frame_count": 0}, run_id=run_id,
-            )
+    result = runner.invoke(app, ["run", str(project_dir), "--workers", "1", "--json"])
 
-        def dry_run(self, ctx: dict) -> list[str]:
-            return ["dummy"]
-
-    # Patch cmd_run to use our dummy stages
-    import openfcd.cli.cmd_run as cmd_run_mod
-
-    def patched_run_cmd(
-        project_path: Path,
-        workers: int = -1,
-        frames: str | None = None,
-        run_id: str | None = None,
-        json_output: bool = False,
-    ) -> None:
-        from datetime import datetime, timezone
-        from openfcd.io.store import FileSessionStore
-        from openfcd.io.project import ProjectModel
-        from openfcd.io.result import HDF5ResultStore
-        from openfcd.pipeline.runner import PipelineRunner
-        from openfcd.cli._output import stage_event_to_json
-        import typer
-
-        store = FileSessionStore.open(project_path)
-        project: ProjectModel = store.project
-
-        if run_id is None:
-            run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
-
-        run_dir = store._dir / "runs" / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-
-        result_store = HDF5ResultStore.open(run_dir / "results.h5", mode="w")
-
-        ctx: dict = {
-            "project": project,
-            "frames_dir": Path(project.data.frames_dir),
-            "pattern": project.data.pattern,
-            "frames_filter": frames,
-            "run_id": run_id,
-            "result_store": result_store,
-            "pattern_period_mm": project.geometry.pattern_period_mm,
-            "optical_stack": project.geometry.optical_stack,
-            "flatfield_sigma": project.process.flatfield_sigma,
-            "detrend": project.process.detrend,
-            "taper": project.process.taper,
-            "edge_nan_mm": project.process.edge_nan_mm,
-            "viz": project.viz,
-            "output": project.output,
-            "batches_processed": [],
-            "frame_count": 0,
-            "frame_paths": [],
-        }
-
-        runner_obj = PipelineRunner([DummyStage()], workers=1)
-
-        for event in runner_obj.iter(ctx, None):
-            if json_output:
-                typer.echo(stage_event_to_json(event))
-
-        result_store.close()
-        manifest = {
-            "project_name": project.name,
-            "run_id": run_id,
-            "status": "success",
-        }
-        store.record_run(run_id, manifest)
-        store.close()
-
-    monkeypatch.setattr(cmd_run_mod, "run_cmd", patched_run_cmd)
-
-    # Now invoke the CLI
-    result = runner.invoke(app, ["run", str(tmp_path), "--json"])
-
-    # Exit code 0 means success; typer.Exit with code=0 still raises
-    # but CliRunner catches it. Exit code 1 is from typer.Exit(0) sometimes.
-    # Actually, typer.Exit(code=0) gives exit_code 0.
-    # Our run_cmd raises typer.Exit(code=0) for success.
-    assert result.exit_code == 0
-
-    lines = [line for line in result.output.strip().split("\n") if line.strip()]
-    assert len(lines) >= 1
-
-    # Each line should be valid JSON with all 12 fields
+    assert result.exit_code == 0, result.output
+    events = [json.loads(line) for line in result.output.splitlines() if line.strip()]
     required_fields = {
-        "kind", "stage", "batch", "frame_idx", "substage", "progress",
-        "total", "completed", "metrics", "run_id", "seq", "timestamp",
+        "kind",
+        "stage",
+        "batch",
+        "frame_idx",
+        "substage",
+        "progress",
+        "total",
+        "completed",
+        "metrics",
+        "run_id",
+        "seq",
+        "timestamp",
     }
-    for line in lines:
-        parsed = json.loads(line)
-        assert required_fields.issubset(set(parsed.keys())), (
-            f"Missing fields in: {parsed}"
-        )
-
-    # Last line should contain a run_id
-    last_parsed = json.loads(lines[-1])
-    assert "run_id" in last_parsed
-    assert last_parsed["run_id"].startswith("run-")
+    for event in events:
+        assert required_fields <= set(event), f"Missing fields in: {event}"
+    assert {event["stage"] for event in events} == {"preprocess", "compute", "postprocess"}
+    run_id = events[-1]["run_id"]
+    assert run_id.startswith("run-")
+    assert (project_dir / "runs" / run_id / "results.h5").is_file()
 
 
-# ---------------------------------------------------------------------------
 # Test 6: project runs with STALE/OK markers
-# ---------------------------------------------------------------------------
+
 
 def test_project_runs_stale(tmp_path: Path) -> None:
     """`openfcd project runs` lists runs with STALE/OK markers."""
@@ -630,3 +577,176 @@ def test_project_runs_stale(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert run_id in result.output
     assert "OK" in result.output
+
+
+def test_auto_mask_cli_fake_backend_writes_annotation_and_report(tmp_path: Path) -> None:
+    import json
+
+    import numpy as np
+    from skimage.io import imsave
+
+    from openfcd.io.annotation import AnnotationSchema, PolygonData
+    from openfcd.io.annotation import load as load_annotation
+    from openfcd.io.annotation import save as save_annotation
+    from openfcd.io.store import FileSessionStore
+
+    project_dir = tmp_path / "auto-cli.ofcd"
+    store = FileSessionStore.new(project_dir, "auto-cli")
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    for idx in range(2):
+        imsave(str(frames_dir / f"Img{idx:06d}.png"), (np.ones((16, 16)) * 120).astype(np.uint8))
+    store.project.data.frames_dir = str(frames_dir)
+    store.project.data.pattern = "Img*.png"
+    store.save()
+    store.close()
+    save_annotation(
+        project_dir / "annotations" / "default.json",
+        AnnotationSchema(
+            frame_polygons={
+                "Img000000.png": [
+                    PolygonData(vertices=[[2.0, 2.0], [2.0, 5.0], [5.0, 5.0]], label="body")
+                ]
+            }
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "auto-mask",
+            str(project_dir),
+            "--backend",
+            "fake",
+            "--fit-mode",
+            "box",
+            "--overwrite",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["frames_total"] == 2
+    assert payload["fit_mode"] == "box"
+    ann = load_annotation(project_dir / "annotations" / "default.json")
+    assert "Img000001.png" in ann.frame_polygons
+    assert all(len(polys[0].vertices) == 4 for polys in ann.frame_polygons.values())
+    assert (project_dir / "annotations" / "auto_mask_report.json").exists()
+
+
+def test_auto_mask_review_cli_writes_png(tmp_path: Path) -> None:
+    import json
+
+    import numpy as np
+    from skimage.io import imsave
+
+    from openfcd.io.annotation import AnnotationSchema, PolygonData
+    from openfcd.io.annotation import save as save_annotation
+    from openfcd.io.store import FileSessionStore
+
+    project_dir = tmp_path / "auto-review.ofcd"
+    store = FileSessionStore.new(project_dir, "auto-review")
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    for idx in range(2):
+        imsave(str(frames_dir / f"Img{idx:06d}.png"), (np.ones((16, 16)) * 120).astype(np.uint8))
+    store.project.data.frames_dir = str(frames_dir)
+    store.project.data.pattern = "Img*.png"
+    store.save()
+    store.close()
+    save_annotation(
+        project_dir / "annotations" / "default.json",
+        AnnotationSchema(
+            frame_polygons={
+                "Img000000.png": [
+                    PolygonData(vertices=[[2.0, 2.0], [2.0, 5.0], [5.0, 5.0]], label="body")
+                ]
+            }
+        ),
+    )
+    result = runner.invoke(app, ["auto-mask", str(project_dir), "--backend", "fake", "--json"])
+    assert result.exit_code == 0, result.output
+
+    output = tmp_path / "review.png"
+    result = runner.invoke(
+        app, ["auto-mask-review", str(project_dir), "--output", str(output), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["frames_rendered"] == 2
+    assert output.exists()
+    assert output.stat().st_size > 0
+
+
+def test_auto_mask_confirm_cli_updates_report(tmp_path: Path) -> None:
+    import json
+
+    import numpy as np
+    from skimage.io import imsave
+
+    from openfcd.io.annotation import AnnotationSchema, PolygonData
+    from openfcd.io.annotation import save as save_annotation
+    from openfcd.io.store import FileSessionStore
+
+    project_dir = tmp_path / "auto-confirm.ofcd"
+    store = FileSessionStore.new(project_dir, "auto-confirm")
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    for idx in range(2):
+        imsave(str(frames_dir / f"Img{idx:06d}.png"), (np.ones((16, 16)) * 120).astype(np.uint8))
+    store.project.data.frames_dir = str(frames_dir)
+    store.project.data.pattern = "Img*.png"
+    store.save()
+    store.close()
+    save_annotation(
+        project_dir / "annotations" / "default.json",
+        AnnotationSchema(
+            frame_polygons={
+                "Img000000.png": [
+                    PolygonData(vertices=[[2.0, 2.0], [2.0, 5.0], [5.0, 5.0]], label="body")
+                ]
+            }
+        ),
+    )
+    result = runner.invoke(app, ["auto-mask", str(project_dir), "--backend", "fake", "--json"])
+    assert result.exit_code == 0, result.output
+    report_path = project_dir / "annotations" / "auto_mask_report.json"
+    report = json.loads(report_path.read_text())
+    report["frames"][1]["needs_review"] = True
+    report["needs_review_count"] = 1
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    result = runner.invoke(app, ["auto-mask-confirm", str(project_dir), "Img000001.png", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["confirmed"] is True
+    assert payload["needs_review"] is False
+    saved = json.loads(report_path.read_text())
+    assert saved["needs_review_count"] == 0
+
+
+def test_new_records_image_folder_and_pattern(tmp_path, monkeypatch):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(
+        app, ["new", "demo", "--image-folder", str(frames), "--pattern", "frame_*.png"]
+    )
+
+    assert result.exit_code == 0, result.output
+    project = ProjectModel.from_yaml(tmp_path / "demo.ofcd" / "project.yaml")
+    assert project.data.frames_dir == str(frames.resolve())
+    assert project.data.pattern == "frame_*.png"
+
+
+def test_new_refuses_to_overwrite_a_project(tmp_path):
+    target = tmp_path / "demo.ofcd"
+    assert runner.invoke(app, ["new", "demo", str(target)]).exit_code == 0
+    before = (target / "project.yaml").read_bytes()
+
+    assert runner.invoke(app, ["new", "demo", str(target)]).exit_code != 0
+    assert (target / "project.yaml").read_bytes() == before

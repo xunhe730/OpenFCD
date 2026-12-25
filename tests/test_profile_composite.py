@@ -1,14 +1,40 @@
 import numpy as np
 
+from openfcd.core.profile import (
+    build_profile_composite_context,
+    render_profile_composite_context,
+)
+
+
+def _render(eta, profile_line, viz_params=None):
+    return render_profile_composite_context(
+        build_profile_composite_context(eta=eta, profile_line=profile_line, viz_params=viz_params)
+    )
+
+
+def test_profile_serif_family_filters_missing_fonts(monkeypatch):
+    from types import SimpleNamespace
+
+    import openfcd.core.profile.render as render
+
+    render._profile_serif_family.cache_clear()
+    monkeypatch.setattr(
+        render.font_manager.fontManager,
+        "ttflist",
+        [SimpleNamespace(name="DejaVu Serif")],
+    )
+
+    assert render._profile_serif_family() == ["DejaVu Serif"]
+
+    render._profile_serif_family.cache_clear()
+
 
 def test_profile_composite_renders_heatmap_colorbar_and_profile():
-    from openfcd.core.profile_composite import render_profile_composite
-
     eta = np.tile(np.linspace(-1.0, 1.0, 32), (16, 1))
-    fig = render_profile_composite(
+    fig = _render(
         eta,
         ((8.0, 2.0), (8.0, 30.0)),
-        {"px_per_mm": 2.0, "strip_mm": 1.0, "show_measurements": False},
+        {"px_per_mm": 2.0, "strip_mm": 1.0},
     )
 
     assert len(fig.axes) >= 3
@@ -23,10 +49,8 @@ def test_profile_composite_renders_heatmap_colorbar_and_profile():
 
 
 def test_profile_composite_hides_colorbar_when_requested():
-    from openfcd.core.profile_composite import render_profile_composite
-
     eta = np.tile(np.linspace(-1.0, 1.0, 32), (16, 1))
-    fig = render_profile_composite(
+    fig = _render(
         eta,
         ((8.0, 2.0), (8.0, 30.0)),
         {"px_per_mm": 2.0, "strip_mm": 1.0, "colorbar": "none"},
@@ -36,12 +60,12 @@ def test_profile_composite_hides_colorbar_when_requested():
 
 
 def test_profile_composite_heatmap_shares_profile_x_axis():
-    from openfcd.core.profile_composite import extract_profile_window, render_profile_composite
+    from openfcd.core.profile import extract_profile_window
 
     eta = np.tile(np.linspace(-1.0, 1.0, 80), (40, 1))
     line = ((20.0, 10.0), (20.0, 70.0))
     window = extract_profile_window(eta, line, px_per_mm=2.0, y_range_mm=12.0)
-    fig = render_profile_composite(eta, line, {"px_per_mm": 2.0, "y_range_mm": 12.0})
+    fig = _render(eta, line, {"px_per_mm": 2.0, "y_range_mm": 12.0})
 
     assert window.y_mm[-1] - window.y_mm[0] >= 50.0
     assert fig.axes[0].get_xlim() == fig.axes[2].get_xlim()
@@ -49,10 +73,8 @@ def test_profile_composite_heatmap_shares_profile_x_axis():
 
 
 def test_profile_composite_axes_visual_x_aligned():
-    from openfcd.core.profile_composite import render_profile_composite
-
     eta = np.tile(np.linspace(-1.0, 1.0, 80), (40, 1))
-    fig = render_profile_composite(eta, ((20.0, 10.0), (20.0, 70.0)), {"px_per_mm": 2.0})
+    fig = _render(eta, ((20.0, 10.0), (20.0, 70.0)), {"px_per_mm": 2.0})
     top = fig.axes[0].get_position()
     bottom = fig.axes[2].get_position()
 
@@ -61,10 +83,8 @@ def test_profile_composite_axes_visual_x_aligned():
 
 
 def test_profile_composite_heatmap_limits_match_roi_with_aligned_axes():
-    from openfcd.core.profile_composite import render_profile_composite
-
     eta = np.tile(np.linspace(-1.0, 1.0, 120), (60, 1))
-    fig = render_profile_composite(
+    fig = _render(
         eta,
         ((30.0, 10.0), (30.0, 110.0)),
         {"px_per_mm": 2.0, "y_range_mm": 12.0},
@@ -77,12 +97,12 @@ def test_profile_composite_heatmap_limits_match_roi_with_aligned_axes():
 
 
 def test_profile_composite_auto_x_window_preserves_drawn_roi_extent():
-    from openfcd.core.profile_composite import extract_profile_window, render_profile_composite
+    from openfcd.core.profile import extract_profile_window
 
     eta = np.ones((80, 300))
     line = ((40.0, 10.0), (40.0, 290.0))
     full_line_mm = 280.0 / 2.0
-    fig = render_profile_composite(eta, line, {"px_per_mm": 2.0, "y_range_mm": 12.0})
+    fig = _render(eta, line, {"px_per_mm": 2.0, "y_range_mm": 12.0})
     x0, x1 = fig.axes[2].get_xlim()
 
     assert (x1 - x0) >= full_line_mm
@@ -92,7 +112,7 @@ def test_profile_composite_auto_x_window_preserves_drawn_roi_extent():
 
 
 def test_profile_composite_min_roi_width_is_extraction_floor():
-    from openfcd.core.profile_composite import extract_profile_window
+    from openfcd.core.profile import extract_profile_window
 
     eta = np.ones((120, 260))
     line = ((60.0, 100.0), (60.0, 110.0))
@@ -111,8 +131,6 @@ def test_profile_composite_min_roi_width_is_extraction_floor():
 
 
 def test_profile_composite_context_validates_scalars():
-    from openfcd.core.profile_composite import build_profile_composite_context
-
     ctx = build_profile_composite_context(
         eta=np.ones((8, 8)),
         profile_line=((1.0, 1.0), (1.0, 7.0)),
@@ -137,8 +155,6 @@ def test_profile_composite_context_validates_scalars():
 
 
 def test_profile_context_uses_spatial_calibration_over_viz_px():
-    from openfcd.core.profile_composite import build_profile_composite_context
-
     ctx = build_profile_composite_context(
         eta=np.ones((8, 80)),
         profile_line=((4.0, 0.0), (4.0, 79.0)),
@@ -155,7 +171,8 @@ def test_profile_context_uses_spatial_calibration_over_viz_px():
 
 def test_resolve_spatial_calibration_prefers_frame_attrs():
     from types import SimpleNamespace
-    from openfcd.core.profile_composite import resolve_spatial_calibration
+
+    from openfcd.core.profile import resolve_spatial_calibration
 
     class ResultStore:
         def read_frame_attrs(self, batch, frame_idx):
@@ -181,7 +198,8 @@ def test_resolve_spatial_calibration_prefers_frame_attrs():
 
 def test_resolve_spatial_calibration_marks_project_fallback_unverified():
     from types import SimpleNamespace
-    from openfcd.core.profile_composite import resolve_spatial_calibration
+
+    from openfcd.core.profile import resolve_spatial_calibration
 
     class ResultStore:
         def read_frame_attrs(self, batch, frame_idx):
@@ -206,8 +224,6 @@ def test_resolve_spatial_calibration_marks_project_fallback_unverified():
 def test_profile_composite_auto_crop_keeps_body_region_in_x():
     from matplotlib.patches import Rectangle
 
-    from openfcd.core.profile_composite import build_profile_composite_context, render_profile_composite_context
-
     eta = np.ones((80, 300))
     eta[30:50, 22:62] = np.nan
     line = ((40.0, 20.0), (40.0, 280.0))
@@ -228,10 +244,8 @@ def test_profile_composite_auto_crop_keeps_body_region_in_x():
 
 
 def test_profile_composite_manual_x_range_overrides_auto():
-    from openfcd.core.profile_composite import render_profile_composite
-
     eta = np.ones((80, 300))
-    fig = render_profile_composite(
+    fig = _render(
         eta,
         ((40.0, 10.0), (40.0, 290.0)),
         {"px_per_mm": 2.0, "y_range_mm": 12.0, "x_range_mm": "10:30"},
@@ -241,7 +255,7 @@ def test_profile_composite_manual_x_range_overrides_auto():
 
 
 def test_profile_composite_manual_x_range_is_display_only():
-    from openfcd.core.profile_composite import extract_profile_window, render_profile_composite
+    from openfcd.core.profile import extract_profile_window
 
     eta = np.ones((120, 300))
     line = ((60.0, 120.0), (60.0, 180.0))
@@ -254,7 +268,7 @@ def test_profile_composite_manual_x_range_is_display_only():
         x_range_mm="10:20",
         auto_crop=False,
     )
-    fig = render_profile_composite(
+    fig = _render(
         eta,
         line,
         {"px_per_mm": 2.0, "min_roi_width_mm": 100.0, "x_range_mm": "10:20"},
@@ -265,10 +279,8 @@ def test_profile_composite_manual_x_range_is_display_only():
 
 
 def test_profile_composite_y_range_controls_final_display_height():
-    from openfcd.core.profile_composite import render_profile_composite
-
     eta = np.ones((120, 240))
-    fig = render_profile_composite(
+    fig = _render(
         eta,
         ((60.0, 20.0), (60.0, 220.0)),
         {"px_per_mm": 2.0, "y_range_mm": 40.0},
@@ -280,8 +292,6 @@ def test_profile_composite_y_range_controls_final_display_height():
 
 def test_body_span_shared_between_heatmap_and_profile():
     from matplotlib.patches import Rectangle
-
-    from openfcd.core.profile_composite import build_profile_composite_context, render_profile_composite_context
 
     eta = np.ones((40, 80))
     eta[16:24, 34:46] = np.nan
@@ -297,28 +307,16 @@ def test_body_span_shared_between_heatmap_and_profile():
     span = fig.axes[2].patches[0]
 
     assert abs(body_rect.get_x() - span.get_x()) < 1e-9
-    assert abs((body_rect.get_x() + body_rect.get_width()) - (span.get_x() + span.get_width())) < 1e-9
+    assert (
+        abs((body_rect.get_x() + body_rect.get_width()) - (span.get_x() + span.get_width())) < 1e-9
+    )
 
 
 def test_profile_composite_empty_without_line():
-    from openfcd.core.profile_composite import render_profile_composite
-
-    fig = render_profile_composite(np.ones((4, 4)), None)
+    fig = _render(np.ones((4, 4)), None)
 
     assert len(fig.axes) == 1
     assert "Draw a profile line" in fig.axes[0].texts[0].get_text()
-
-
-def test_extract_line_profile_uses_user_line_not_midline():
-    from openfcd.core.profile_composite import extract_line_profile
-
-    eta = np.zeros((10, 10), dtype=float)
-    eta[2, :] = 3.0
-    eta[5, :] = 9.0
-
-    _, values = extract_line_profile(eta, ((2.0, 0.0), (2.0, 9.0)))
-
-    assert np.allclose(values, 3.0)
 
 
 def test_wavelength_profile_renderer_uses_profile_context():
@@ -350,3 +348,63 @@ def test_wavelength_profile_renderer_uses_profile_context():
     ydata = fig.axes[2].lines[0].get_ydata()
 
     assert np.nanmax(ydata) == 3.0
+
+
+def test_wavelength_profile_renderer_resolves_h5_frame_metadata(monkeypatch):
+    from types import SimpleNamespace
+
+    from matplotlib.figure import Figure
+
+    import openfcd.gui.renderers.wavelength_profile as renderer_mod
+    from openfcd.gui.renderers.wavelength_profile import ProfileCompositeRenderer
+
+    captured = {}
+
+    class Results:
+        def read_frame(self, batch, frame_idx):
+            assert batch == "default"
+            assert frame_idx == 7
+            return np.ones((10, 10), dtype=float)
+
+        def read_frame_attrs(self, batch, frame_idx):
+            assert batch == "default"
+            assert frame_idx == 7
+            return {
+                "frame_path": "/tmp/source/frame_000007.png",
+                "pixel_per_mm": 12.5,
+                "spatial_calibration_source": "frame_attrs",
+            }
+
+        def read_batch_meta(self, batch):
+            assert batch == "default"
+            return {}
+
+    def fake_build_profile_composite_context(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace()
+
+    def fake_render_profile_composite_context(_context, fig, layout_mode):
+        assert layout_mode == "preview"
+        return fig
+
+    monkeypatch.setattr(
+        renderer_mod,
+        "build_profile_composite_context",
+        fake_build_profile_composite_context,
+    )
+    monkeypatch.setattr(
+        renderer_mod,
+        "render_profile_composite_context",
+        fake_render_profile_composite_context,
+    )
+
+    fig = ProfileCompositeRenderer().render(
+        Results(),
+        "default",
+        SimpleNamespace(frame_idx=7, profile_line=((2.0, 0.0), (2.0, 9.0))),
+    )
+
+    assert isinstance(fig, Figure)
+    assert captured["frame_name"] == "frame_000007.png"
+    assert captured["spatial_calibration"].pixel_per_mm == 12.5
+    assert captured["spatial_calibration"].source == "frame_attrs"

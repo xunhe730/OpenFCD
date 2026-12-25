@@ -1,4 +1,5 @@
 """Unit tests for build_reference_from_paths."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -31,15 +32,11 @@ def checkerboard_dir(tmp_path: Path) -> tuple[Path, list[Path]]:
 
 
 class TestBuildReferenceFromPaths:
-    def test_mean_matches_build_reference(
-        self, checkerboard_dir: tuple[Path, list[Path]]
-    ) -> None:
+    def test_mean_matches_build_reference(self, checkerboard_dir: tuple[Path, list[Path]]) -> None:
         """Explicit-list mean must equal directory-glob mean."""
         frames_dir, paths = checkerboard_dir
         result = build_reference_from_paths(paths, reducer="mean")
-        expected = build_reference(
-            frames_dir, "*.png", n=5, stride=1, reducer="mean"
-        )
+        expected = build_reference(frames_dir, "*.png", n=5, stride=1, reducer="mean")
         assert np.allclose(result, expected), (
             f"mean mismatch: max diff = {np.abs(result - expected).max()}"
         )
@@ -50,14 +47,10 @@ class TestBuildReferenceFromPaths:
         """Explicit-list median must equal directory-glob median."""
         frames_dir, paths = checkerboard_dir
         result = build_reference_from_paths(paths, reducer="median")
-        expected = build_reference(
-            frames_dir, "*.png", n=5, stride=1, reducer="median"
-        )
+        expected = build_reference(frames_dir, "*.png", n=5, stride=1, reducer="median")
         assert np.allclose(result, expected)
 
-    def test_min_reducer(
-        self, checkerboard_dir: tuple[Path, list[Path]]
-    ) -> None:
+    def test_min_reducer(self, checkerboard_dir: tuple[Path, list[Path]]) -> None:
         """min reducer should return pixel-wise minimum."""
         _, paths = checkerboard_dir
         result = build_reference_from_paths(paths, reducer="min")
@@ -65,17 +58,13 @@ class TestBuildReferenceFromPaths:
         # min <= mean for all pixels
         assert (result <= expected + 1e-9).all()
 
-    def test_output_dtype_float64(
-        self, checkerboard_dir: tuple[Path, list[Path]]
-    ) -> None:
+    def test_output_dtype_float64(self, checkerboard_dir: tuple[Path, list[Path]]) -> None:
         """Output must be float64 to match build_reference."""
         _, paths = checkerboard_dir
         result = build_reference_from_paths(paths)
         assert result.dtype == np.float64
 
-    def test_output_shape(
-        self, checkerboard_dir: tuple[Path, list[Path]]
-    ) -> None:
+    def test_output_shape(self, checkerboard_dir: tuple[Path, list[Path]]) -> None:
         """Output shape must match single-frame shape."""
         _, paths = checkerboard_dir
         result = build_reference_from_paths(paths)
@@ -86,9 +75,7 @@ class TestBuildReferenceFromPaths:
         with pytest.raises(ValueError, match="empty frame list"):
             build_reference_from_paths([])
 
-    def test_unknown_reducer_raises(
-        self, checkerboard_dir: tuple[Path, list[Path]]
-    ) -> None:
+    def test_unknown_reducer_raises(self, checkerboard_dir: tuple[Path, list[Path]]) -> None:
         """Unknown reducer must raise ValueError."""
         _, paths = checkerboard_dir
         with pytest.raises(ValueError, match="Unknown reducer"):

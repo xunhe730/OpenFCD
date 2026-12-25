@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use OpenFCD, please cite the version you used and the method paper listed under references."
+type: software
+title: "OpenFCD"
+abstract: "Desktop application and command-line tool that reconstructs the height of a liquid surface from video of a checkerboard by fast checkerboard demodulation."
+authors:
+  - family-names: Zhang
+    given-names: Xingdong
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/xunhe730/OpenFCD"
+keywords:
+  - fast checkerboard demodulation
+  - synthetic schlieren
+  - free-surface measurement
+  - surface waves
+  - fluid dynamics
+references:
+  - type: article
+    title: "Real-time quantitative Schlieren imaging by fast Fourier demodulation of a checkered backdrop"
+    authors:
+      - family-names: Wildeman
+        given-names: Sander
+    journal: "Experiments in Fluids"
+    volume: 59
+    start: 97
+    year: 2018
+    doi: 10.1007/s00348-018-2553-9

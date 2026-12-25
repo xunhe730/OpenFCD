@@ -1,3 +1,5 @@
+"""Spatial calibration from a manually marked checkerboard span."""
+
 from __future__ import annotations
 
 import json
@@ -5,7 +7,6 @@ import math
 from pathlib import Path
 
 import typer
-
 
 Point = tuple[float, float]
 
@@ -29,7 +30,7 @@ def grid_pixel_calibration(
     cells: float,
     cell_mm: float,
 ) -> dict[str, float]:
-    """Calculate pixel/mm from two manually marked endpoints."""
+    """Compute the scale in px/mm from two (x, y) endpoints spanning ``cells`` cells."""
     cells = float(cells)
     cell_mm = float(cell_mm)
     if cells <= 0:
@@ -60,7 +61,7 @@ def _pick_points_interactive(image_path: Path) -> tuple[Point, Point]:
     ax.imshow(img, cmap="gray")
     ax.set_title("Click the two endpoints of a known checkerboard span")
     ax.set_axis_off()
-    typer.echo("Click two endpoints in the image window, then close is not needed.")
+    typer.echo("Click the two endpoints in the image window. It closes after the second click.")
     pts = plt.ginput(2, timeout=0)
     plt.close(fig)
     if len(pts) != 2:
@@ -96,6 +97,7 @@ def calibrate_grid_cmd(
     compare_px_per_mm: float | None = None,
     json_output: bool = False,
 ) -> dict[str, float]:
+    """Measure px/mm from an image, print the report and return it."""
     if not image.exists():
         raise FileNotFoundError(f"image not found: {image}")
     if points:

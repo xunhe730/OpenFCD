@@ -1,7 +1,6 @@
-"""End-to-end wave-stats test on a spatially decaying sine wave (v2).
+"""End-to-end wave-stats test on a spatially decaying sine wave.
 
-Two segments (fore-like at low s, aft-like at high s) replace the v1
-binary fore/aft model. Same physics, same expectations.
+Two segments are used, fore-like at low s and aft-like at high s.
 """
 
 from __future__ import annotations
@@ -15,8 +14,7 @@ from openfcd.core.wave_stats import (
     compute_frame_wave_stats,
 )
 
-
-# ── Physical constants ───────────────────────────────────────────────────────
+# Physical constants
 
 LAMBDA_MM = 10.0
 ALPHA = 0.05
@@ -31,12 +29,10 @@ H = 100
 L_MM = 100.0
 W = int(L_MM * PX_PER_MM) + 1
 
-# s_mm is centered on the line midpoint (s=0 at L_MM/2). Originally these
-# segments lived on a [0, L_MM] axis as (5, 30) and (60, 95); they are
-# translated by -L_MM/2 here to preserve identical pixel coverage.
+# s_mm is centered on the line midpoint (s=0 at L_MM/2).
 _HALF = L_MM / 2.0
-FORE_LO, FORE_HI = 5.0 - _HALF, 30.0 - _HALF   # = (-45.0, -20.0): low-s end, near-field
-AFT_LO, AFT_HI = 60.0 - _HALF, 95.0 - _HALF    # = (10.0, 45.0): high-s end, far-field
+FORE_LO, FORE_HI = 5.0 - _HALF, 30.0 - _HALF  # = (-45.0, -20.0): low-s end, near-field
+AFT_LO, AFT_HI = 60.0 - _HALF, 95.0 - _HALF  # = (10.0, 45.0): high-s end, far-field
 SEGMENTS: list[tuple[float, float]] = [(FORE_LO, FORE_HI), (AFT_LO, AFT_HI)]
 FORE_IDX, AFT_IDX = 0, 1
 
@@ -49,9 +45,7 @@ HEIGHT_RATIO_MIN = 2.0
 def _make_eta_frame(t: float) -> np.ndarray:
     cols = np.arange(W, dtype=np.float64)
     s_mm = cols / PX_PER_MM
-    eta_row = A0 * np.exp(-ALPHA * s_mm) * np.sin(
-        2.0 * np.pi * s_mm / LAMBDA_MM - OMEGA * t
-    )
+    eta_row = A0 * np.exp(-ALPHA * s_mm) * np.sin(2.0 * np.pi * s_mm / LAMBDA_MM - OMEGA * t)
     return np.tile(eta_row, (H, 1))
 
 
@@ -63,7 +57,6 @@ def _run_frame(t: float) -> FrameWaveStats:
     return compute_frame_wave_stats(
         eta=_make_eta_frame(t),
         profile_line=_profile_line(),
-        body_polygon_rc=None,
         px_per_mm=PX_PER_MM,
         segments=SEGMENTS,
         prominence_k=PROMINENCE_K,

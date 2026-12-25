@@ -1,31 +1,19 @@
-# Import submodule first so `from openfcd.core import fcd` resolves to the module.
-from openfcd.core import fcd  # noqa: F401 — exposes openfcd.core.fcd as a module
+"""Numerical core of OpenFCD: demodulation, masking and field reductions."""
 
-# Re-export individual symbols for convenience imports.
-from openfcd.core.fcd import (
-    calculate_carriers,
-    fcd as fcd_fn,
-    fftinvgrad,
-    carrier_wavelength_mm,
-)
+from openfcd.core import fcd
+from openfcd.core.fcd import calculate_carriers, fftinvgrad
 from openfcd.core.flatfield import flatfield_normalize
-from openfcd.core.mask import polygon_mask, auto_mask
-from openfcd.core.temporal import time_mean, time_median, time_rms
 from openfcd.core.inpaint import inpaint_fft
-from openfcd.core.heading import detect_heading
-from openfcd.core.polygon_source import (
-    PolygonSource, FixedPolygonSource, TrackedPolygonSource,
-    AutoPolygonSource, find_oriented_polygon, estimate_object_dimensions,
-)
+from openfcd.core.mask import auto_mask, polygon_mask
+from openfcd.core.types import Carrier
 
 __all__ = [
+    "Carrier",
+    "auto_mask",
+    "calculate_carriers",
     "fcd",
-    "calculate_carriers", "fcd_fn", "fftinvgrad", "carrier_wavelength_mm",
+    "fftinvgrad",
     "flatfield_normalize",
-    "polygon_mask", "auto_mask",
-    "time_mean", "time_median", "time_rms",
     "inpaint_fft",
-    "detect_heading",
-    "PolygonSource", "FixedPolygonSource", "TrackedPolygonSource",
-    "AutoPolygonSource", "find_oriented_polygon", "estimate_object_dimensions",
+    "polygon_mask",
 ]

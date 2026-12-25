@@ -1,4 +1,5 @@
-"""StageEvent serialization and display helpers."""
+"""Formatting of pipeline events for terminal output."""
+
 from __future__ import annotations
 
 import json
@@ -7,7 +8,7 @@ from openfcd.pipeline.base import StageEvent
 
 
 def stage_event_to_json(event: StageEvent) -> str:
-    """Serialize a StageEvent to a single-line JSON string with all 12 fields."""
+    """Serialize every field of a StageEvent to one line of JSON."""
     data: dict[str, object] = {
         "kind": event.kind,
         "stage": event.stage,
@@ -26,7 +27,7 @@ def stage_event_to_json(event: StageEvent) -> str:
 
 
 def format_progress(event: StageEvent) -> str:
-    """Human-readable progress string for non-JSON mode."""
+    """Format an event as a human-readable line."""
     if event.kind == "progress":
         pct = f"{event.progress:.0%}" if event.progress is not None else "??"
         frame = f"frame {event.frame_idx}" if event.frame_idx is not None else ""

@@ -1,11 +1,12 @@
 """Filament detector must not flag wave-induced carrier-amplitude dips.
 
-Companion fix: openfcd/pipeline/frame.py calls detect_filament_occluders on
-the reference image (ref_ff), not the deformed image (def_ff). Wave fronts
+openfcd/pipeline/frame.py calls detect_filament_occluders on the reference
+image (ref_ff), not the deformed image (def_ff). Wave fronts
 on def_ff locally compress the checkerboard carrier and produce elongated
 low-amplitude bands that pass the filament shape filter (aspect>=2.5,
 length>=10, width<=14, area>=12), causing spurious NaN slivers in eta.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -30,8 +31,8 @@ def _wave_warp(img: np.ndarray, amp_px: float, lam_px: float) -> np.ndarray:
     return map_coordinates(img, [yy + dy, xx], order=1, mode="reflect")
 
 
-def test_pure_wave_deformation_does_not_trigger_filament_on_reference() -> None:
-    """Reference image (no waves, no filaments) must produce empty filament mask."""
+def test_undeformed_reference_has_no_filament() -> None:
+    """An image without waves or filaments gives an empty filament mask."""
     ref = _checkerboard()
     carriers = calculate_carriers(ref - ref.mean())
     mask_ref = detect_filament_occluders(ref, carriers)
@@ -42,13 +43,12 @@ def test_pure_wave_deformation_does_not_trigger_filament_on_reference() -> None:
 
 
 def test_pure_wave_deformation_would_false_positive_on_deformed() -> None:
-    """Lock in the documented bug mechanism.
+    """Lock in the false-positive mechanism.
 
     Running detect_filament_occluders on def_ff with a pure wave deformation
     and no actual filaments must produce non-zero hits — this is exactly the
-    pathology that motivated switching the call site in frame.py to ref_ff.
-    If this assertion ever fails, the underlying false-positive mechanism has
-    changed and the rationale for the fix should be reconsidered.
+    reason frame.py runs the detector on ref_ff. If this assertion fails, the
+    false-positive mechanism has changed and that choice should be reconsidered.
     """
     ref = _checkerboard()
     deformed = _wave_warp(ref, amp_px=2.5, lam_px=40.0)
@@ -67,7 +67,7 @@ def test_auto_mask_threshold_robust_to_wave_deformation() -> None:
     auto_mask feeds carrier_loss_mask, which OR-merges into occlusion_mask
     in compute_frame. If the 0.2 threshold ever drops low enough that
     wave-induced dips trigger auto_mask, NaN slivers reappear via that path
-    even after the filament-detector fix. This test guards that boundary.
+    even with the detector on ref_ff. This test guards that boundary.
     """
     ref = _checkerboard()
     deformed = _wave_warp(ref, amp_px=2.5, lam_px=40.0)

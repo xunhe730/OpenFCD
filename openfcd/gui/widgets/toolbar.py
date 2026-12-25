@@ -1,23 +1,38 @@
-"""Toolbar widget — action buttons matching chrome.jsx spec."""
+"""Main toolbar: project, run, preview and theme controls."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QIcon, QMouseEvent
 from PyQt6.QtWidgets import (
-    QWidget, QHBoxLayout, QPushButton, QLabel, QFrame, QCheckBox,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QWidget,
 )
-from PyQt6.QtCore import pyqtSignal, QEvent, QSize, QObject
 
 from openfcd.gui import tokens
-from openfcd.gui.icons import get_icon, ICON_NEW, ICON_OPEN, ICON_SAVE, ICON_RUN, ICON_STOP, ICON_LIGHT_MODE, ICON_DARK_MODE
-from PyQt6.QtGui import QMouseEvent, QIcon
+from openfcd.gui.icons import (
+    ICON_DARK_MODE,
+    ICON_LIGHT_MODE,
+    ICON_NEW,
+    ICON_OPEN,
+    ICON_RUN,
+    ICON_SAVE,
+    ICON_STOP,
+    get_icon,
+)
 
 if TYPE_CHECKING:
     from PyQt6.QtCore import QEvent as QEventType
 
 
 class _ToolbarButton(QPushButton):
-    """Button with hover via eventFilter (no CSS :hover pseudo-class)."""
+    """Toolbar button that styles hover in an event filter instead of ``:hover``."""
 
     _icon_text: str
     _icon: QIcon | None
@@ -25,8 +40,9 @@ class _ToolbarButton(QPushButton):
     _primary: bool
     _muted: bool
 
-
-    def __init__(self, text: str = "", icon_text: str = "", icon: QIcon | None = None, parent=None) -> None:
+    def __init__(
+        self, text: str = "", icon_text: str = "", icon: QIcon | None = None, parent=None
+    ) -> None:
         super().__init__(text, parent)
         self._icon_text = icon_text
         self._icon = icon
@@ -70,40 +86,6 @@ class _ToolbarButton(QPushButton):
             "font-weight:500",
             "font-family:" + tokens.FONT_UI,
             "border:none",
-        ]
-        self.setStyleSheet(";" .join(parts) + ";")
-
-
-class _SearchButton(QPushButton):
-    """Search button with bg-tertiary and ⌘K badge."""
-
-    _hovered: bool
-
-    def __init__(self, parent=None) -> None:
-        super().__init__("Search…", parent)
-        self._hovered = False
-        self.installEventFilter(self)
-        self.setFixedHeight(28)
-        self.setMinimumWidth(180)
-        tokens.on_theme_changed(self._apply_style)
-        self._apply_style()
-
-    def eventFilter(self, a0, a1: QEventType | None) -> bool:  # noqa: ANN001
-        if a1 and a1.type() in (QEvent.Type.Enter, QEvent.Type.Leave):
-            self._hovered = a1.type() == QEvent.Type.Enter
-            self._apply_style()
-        return super().eventFilter(a0, a1)
-
-    def _apply_style(self) -> None:
-        bg = tokens.BORDER_SUBTLE if self._hovered else tokens.BG_TERTIARY
-        parts = [
-            "background:" + bg,
-            "color:" + tokens.TEXT_SECONDARY,
-            "border:1px solid " + tokens.BORDER_SUBTLE,
-            "border-radius:6px",
-            "padding:5px 10px",
-            "font-size:12px",
-            "font-family:" + tokens.FONT_UI,
         ]
         self.setStyleSheet(";".join(parts) + ";")
 
@@ -152,7 +134,7 @@ class _ThemeToggle(QPushButton):
 
 
 class _PreviewToggle(QPushButton):
-    """ON/OFF preview toggle. When ON: η overlay shown. OFF: source only."""
+    """Toggle between the η overlay (on) and the source image (off)."""
 
     toggled_preview = pyqtSignal(bool)  # True=on, False=off
 
@@ -186,14 +168,14 @@ class _PreviewToggle(QPushButton):
 
 
 class Toolbar(QWidget):
-    """Action toolbar: New, Open, Save | Run, Cancel | Preview + Overlap + Colorbar | Theme Toggle."""
+    """Toolbar with New, Open, Save, Run/Cancel, preview options and theme toggle."""
 
     new_project_clicked = pyqtSignal()
     open_clicked = pyqtSignal()
     save_clicked = pyqtSignal()
     run_clicked = pyqtSignal()
     cancel_clicked = pyqtSignal()
-    preview_changed = pyqtSignal(bool)    # True=on, False=off
+    preview_changed = pyqtSignal(bool)  # True=on, False=off
     overlap_changed = pyqtSignal(bool)
     colorbar_changed = pyqtSignal(bool)
 
@@ -207,6 +189,7 @@ class Toolbar(QWidget):
 
     def __init__(self, running: bool = False, parent=None) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setFixedHeight(40)
         self._running = running
         self._dividers = []
@@ -215,9 +198,10 @@ class Toolbar(QWidget):
         self._apply_theme()
 
     def _apply_theme(self) -> None:
+        # Scoped to the bar: the child widgets would inherit an unscoped border.
         self.setStyleSheet(
-            "background:" + tokens.BG_PRIMARY + ";"
-            "border-bottom:1px solid " + tokens.BORDER_SUBTLE + ";"
+            f"Toolbar {{ background:{tokens.BG_PRIMARY};"
+            f"border-bottom:1px solid {tokens.BORDER_SUBTLE}; }}"
         )
         self._running_label.setStyleSheet(
             "color:" + tokens.ACCENT_CLAY + ";font-size:11px;"
@@ -234,7 +218,6 @@ class Toolbar(QWidget):
         layout.setContentsMargins(8, 0, 8, 0)
         layout.setSpacing(2)
 
-        # Left buttons
         self._btn_new_project = _ToolbarButton("New…", icon=get_icon(ICON_NEW))
         self._btn_new_project.clicked.connect(self.new_project_clicked)
         layout.addWidget(self._btn_new_project)
@@ -249,7 +232,6 @@ class Toolbar(QWidget):
 
         layout.addWidget(self._divider())
 
-        # Run / Cancel
         self._btn_run = _ToolbarButton("Run", icon=get_icon(ICON_RUN))
         self._btn_run.set_primary(True)
         self._btn_run.clicked.connect(self.run_clicked)
@@ -260,14 +242,12 @@ class Toolbar(QWidget):
         self._btn_cancel.clicked.connect(self.cancel_clicked)
         layout.addWidget(self._btn_cancel)
 
-        # Running indicator (hidden by default)
         self._running_label = QLabel()
         self._running_label.setVisible(False)
         layout.addWidget(self._running_label)
 
         layout.addWidget(self._divider())
 
-        # Preview toggle + Overlap + Colorbar inline
         self._btn_preview_toggle = _PreviewToggle()
         self._btn_preview_toggle.toggled_preview.connect(self._on_preview_toggled)
         self._btn_preview_toggle.toggled_preview.connect(self.preview_changed)
@@ -287,14 +267,15 @@ class Toolbar(QWidget):
         self._colorbar_cb.toggled.connect(self.colorbar_changed)
         layout.addWidget(self._colorbar_cb)
 
-        # Spacer
         layout.addStretch()
 
-        # Theme toggle
+        # The macOS style reports a smaller layout rectangle, which clips labels.
+        for box in (self._overlap_cb, self._colorbar_cb):
+            box.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
+
         self._theme_toggle = _ThemeToggle()
         layout.addWidget(self._theme_toggle)
 
-        # Managed by _apply_theme
         self.set_running(self._running)
 
     def _on_preview_toggled(self, on: bool) -> None:
@@ -312,10 +293,10 @@ class Toolbar(QWidget):
         return sep
 
     def set_running(self, running: bool, elapsed: str = "") -> None:
-        """Toggle Run/Cancel visibility and show running indicator."""
+        """Swap Run for Cancel and show the running indicator with ``elapsed`` text."""
         self._running = running
         self._btn_run.setVisible(not running)
-        self._btn_cancel.setVisible(running)   # Cancel shows while running
+        self._btn_cancel.setVisible(running)
         if running:
             self._btn_cancel.set_muted(False)
             self._btn_cancel.setStyleSheet(
@@ -332,18 +313,21 @@ class Toolbar(QWidget):
             self._running_label.setVisible(False)
 
     def set_preview_available(self, available: bool) -> None:
-        """Enable/disable the Preview toggle button."""
+        """Enable or disable the preview toggle.
+
+        Disabling also switches it off, without emitting ``preview_changed``.
+        """
         self._btn_preview_toggle.setEnabled(available)
         if not available:
             self._btn_preview_toggle.blockSignals(True)
             self._btn_preview_toggle.setChecked(False)
             self._btn_preview_toggle.blockSignals(False)
-            self._btn_preview_toggle._apply_style()
             self._overlap_cb.setEnabled(False)
             self._colorbar_cb.setEnabled(False)
+        self._btn_preview_toggle._apply_style()
 
     def set_preview_on(self, on: bool) -> None:
-        """Programmatically set preview on/off without emitting toggled_preview."""
+        """Set the preview state without emitting ``preview_changed``."""
         self._btn_preview_toggle.blockSignals(True)
         self._btn_preview_toggle.setChecked(on)
         self._btn_preview_toggle.blockSignals(False)
@@ -352,13 +336,10 @@ class Toolbar(QWidget):
         self._btn_preview_toggle._apply_style()
 
     def preview_on(self) -> bool:
-        """Return True if preview is currently ON."""
         return self._btn_preview_toggle.isChecked()
 
     def overlap_on(self) -> bool:
-        """Return True if Overlap checkbox is checked."""
         return self._overlap_cb.isChecked()
 
     def colorbar_on(self) -> bool:
-        """Return True if Colorbar checkbox is checked."""
         return self._colorbar_cb.isChecked()

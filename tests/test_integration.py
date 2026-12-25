@@ -1,22 +1,25 @@
 """Integration tests for the full GUI compute chain: new project -> compute -> run -> results."""
+
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
 import numpy as np
-import numpy as np
-
 from PyQt6.QtCore import QCoreApplication
 from PyQt6.QtWidgets import QApplication
 
 from openfcd.gui.controllers.session_controller import SessionController
-from openfcd.gui.mainwindow import MainWindow, _SingleFrameWorker, _repair_optical_config, _parse_workers_value
-from openfcd.cli.cmd_run import _resolve_reference
-from openfcd.io.store import FileSessionStore
-from openfcd.io.store import FileSessionStore
-from openfcd.io.project import ProjectModel
+from openfcd.gui.mainwindow import (
+    MainWindow,
+    _parse_workers_value,
+    _repair_optical_config,
+    _SingleFrameWorker,
+)
 from openfcd.io.annotation import AnnotationSchema
+from openfcd.io.project import ProjectModel
+from openfcd.io.store import FileSessionStore
+from openfcd.pipeline.inputs import resolve_reference
 
 
 def _capture_frame_done(results: list):
@@ -29,6 +32,7 @@ def _capture_frame_done(results: list):
 def _write_gray(path: Path, arr: np.ndarray) -> None:
     """Write a 2D numpy array as a grayscale image."""
     from skimage.io import imsave
+
     imsave(str(path), arr)
 
 
@@ -126,7 +130,7 @@ class TestSingleFrameComputeChain:
     def test_single_frame_compute_chain(self) -> None:
         """Create a project with valid geometry, synthetic images, run
         _SingleFrameWorker, and verify frame_done emits numpy array."""
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _qapp = QCoreApplication.instance() or QCoreApplication([])
 
         tmp = Path(tempfile.mkdtemp())
         project_dir = tmp / "compute_test.ofcd"
@@ -138,8 +142,12 @@ class TestSingleFrameComputeChain:
 
         size = 200
         x, y = np.meshgrid(np.arange(size), np.arange(size))
-        ref_arr = (np.sin(2 * np.pi * x / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(np.uint8)
-        def_arr = (np.sin(2 * np.pi * (x + 0.5) / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(np.uint8)
+        ref_arr = (np.sin(2 * np.pi * x / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(
+            np.uint8
+        )
+        def_arr = (np.sin(2 * np.pi * (x + 0.5) / 8) * np.sin(2 * np.pi * y / 8) * 50 + 128).astype(
+            np.uint8
+        )
 
         ref_path = img_dir / "ref.png"
         frame_path = img_dir / "frame_000.png"
@@ -239,11 +247,11 @@ class TestReferenceSelectionIntegration:
     """Test 5: GUI reference selection updates reference mode and source."""
 
     def test_set_reference_switches_project_to_use_existing(self) -> None:
-        app = QApplication.instance() or QApplication([])
+        _qapp = QApplication.instance() or QApplication([])
 
         tmp = Path(tempfile.mkdtemp())
         controller = SessionController()
-        project_dir = controller.new_project(
+        controller.new_project(
             name="ref_mode_test",
             location=tmp,
             optical_preset="pattern_below_window",
@@ -302,6 +310,6 @@ class TestReferenceSelectionIntegration:
             reference={"mode": "build", "source": "Img0002.png"},
         )
 
-        loaded = _resolve_reference(proj, tmp)
+        loaded = resolve_reference(proj, tmp)
         assert loaded.shape == (8, 8)
         assert float(loaded.mean()) > 100.0

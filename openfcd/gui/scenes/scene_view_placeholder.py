@@ -1,11 +1,15 @@
+"""Fallback view for scene selections without a dedicated widget."""
+
 from __future__ import annotations
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel
+
 from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
+
 from openfcd.gui import tokens
 
 
 class SceneViewPlaceholder(QWidget):
-    """Placeholder center panel for a selected Scene (pre-Phase-3)."""
+    """Show the type, name, id and frame count of a scene."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -28,9 +32,7 @@ class SceneViewPlaceholder(QWidget):
         self._lbl_name.setStyleSheet(
             f"color:{tokens.TEXT_PRIMARY};font-size:16px;font-weight:600;padding:4px 0;"
         )
-        self._lbl_frames.setStyleSheet(
-            f"color:{tokens.TEXT_MUTED};font-size:12px;"
-        )
+        self._lbl_frames.setStyleSheet(f"color:{tokens.TEXT_MUTED};font-size:12px;")
 
     def set_scene(self, scene_id: str, scene_type: str, name: str, frame_count: int) -> None:
         self._lbl_type.setText(scene_type.upper())

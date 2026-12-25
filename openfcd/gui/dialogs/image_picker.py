@@ -1,20 +1,34 @@
-"""Image picker dialog with thumbnail grid for frame import."""
+"""Thumbnail-grid dialog for choosing the frames to import."""
+
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
-from PyQt6.QtGui import QPixmap, QImage, QPainter, QColor, QPen, QFont, QFontMetrics
+from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QScrollArea, QWidget, QGridLayout, QInputDialog,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
 )
 
 from openfcd.gui import tokens
 
 
 class ThumbnailLoader(QThread):
-    """Lazy thumbnail loader — emits QImage (safe in non-main thread)."""
+    """Load thumbnails in a worker thread.
+
+    Emits ``QImage`` because ``QPixmap`` may only be used on the GUI thread.
+    """
 
     image_ready = pyqtSignal(int, object)  # (index, QImage | None)
 
@@ -47,7 +61,7 @@ class ThumbnailLoader(QThread):
 
 
 class PickerThumbCell(QWidget):
-    """Single thumbnail cell with checkbox, pixmap, and filename label."""
+    """Checkable thumbnail with its file name; a click anywhere toggles it."""
 
     toggled = pyqtSignal(int, bool)  # (frame_idx, is_checked)
 
@@ -81,7 +95,7 @@ class PickerThumbCell(QWidget):
     def set_pixmap(self, qimage: QImage | None) -> None:
         if qimage is None or qimage.isNull():
             return
-        # Letterbox on main thread using QPainter
+        # Letterbox here: QPixmap must be painted on the GUI thread.
         canvas = QPixmap(self._icon_w, self._icon_h)
         canvas.fill(self._bg_color)
         x = (self._icon_w - qimage.width()) // 2
@@ -102,35 +116,28 @@ class PickerThumbCell(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self._cell_w, self._cell_h
 
-        # Cell background + border
-        border_color = (
-            QColor(tokens.ACCENT_CLAY) if self._checked else QColor(tokens.BORDER_SUBTLE)
-        )
+        border_color = QColor(tokens.ACCENT_CLAY) if self._checked else QColor(tokens.BORDER_SUBTLE)
         p.setPen(QPen(border_color, 2.0 if self._checked else 1.0))
         p.setBrush(QColor(tokens.BG_TERTIARY))
         p.drawRoundedRect(0, 0, w - 1, h - 1, 4, 4)
 
-        # Thumbnail area (160×120, centred horizontally with 10px margin)
         margin = 10
         thumb_x = margin
         thumb_y = margin
         thumb_w = self._icon_w
         thumb_h = self._icon_h
 
-        # Dark background for thumbnail area
         p.fillRect(thumb_x, thumb_y, thumb_w, thumb_h, self._bg_color)
 
-        # Draw pixmap if available
         if self._pixmap and not self._pixmap.isNull():
             p.drawPixmap(thumb_x, thumb_y, self._pixmap)
 
-        # Checkbox overlay — top-left of thumbnail (hand-painted, always visible)
+        # The checkbox is painted by hand so it stays visible over any image.
         cb_x, cb_y, cb_sz = thumb_x + 4, thumb_y + 4, 16
         if self._checked:
             p.setBrush(QColor(tokens.ACCENT_CLAY))
             p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(cb_x, cb_y, cb_sz, cb_sz, 3, 3)
-            # Checkmark lines
             p.setPen(QPen(QColor("#ffffff"), 2.0))
             p.drawLine(cb_x + 3, cb_y + 8, cb_x + 6, cb_y + 12)
             p.drawLine(cb_x + 6, cb_y + 12, cb_x + 13, cb_y + 4)
@@ -139,7 +146,6 @@ class PickerThumbCell(QWidget):
             p.setPen(QPen(QColor(tokens.BORDER_STRONG), 1.2))
             p.drawRoundedRect(cb_x, cb_y, cb_sz, cb_sz, 3, 3)
 
-        # Filename label — below thumbnail, elided to fit
         label_y = thumb_y + thumb_h + 6
         font = QFont(tokens.FONT_MONO.split(",")[0].strip(), 9)
         p.setFont(font)
@@ -156,19 +162,19 @@ class PickerThumbCell(QWidget):
 
 
 class ImagePickerDialog(QDialog):
-    """Dialog with thumbnail grid for selecting frames to import.
+    """Choose the frames to import and whether to build a reference from them.
 
-    Args:
-        parent: Optional parent widget.
-        frames: List of image file paths to display.
+    All frames except those with the indices ``unchecked`` are checked initially.
     """
 
     def __init__(
         self,
         parent=None,
         frames: list[Path] | None = None,
+        unchecked: Collection[int] = (),
     ) -> None:
         super().__init__(parent)
+        self._unchecked = frozenset(unchecked)
         self._frames = list(frames or [])
         self._cells: list[PickerThumbCell] = []
         self.setWindowTitle("Select Images to Import")
@@ -181,7 +187,6 @@ class ImagePickerDialog(QDialog):
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
 
-        # Toolbar row
         bar = QHBoxLayout()
         for label, slot in [
             ("Select All", self._select_all),
@@ -196,7 +201,6 @@ class ImagePickerDialog(QDialog):
         bar.addStretch()
         layout.addLayout(bar)
 
-        # Scroll area with grid of cells
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -209,20 +213,18 @@ class ImagePickerDialog(QDialog):
         self._scroll.setWidget(self._grid_container)
         layout.addWidget(self._scroll, 1)
 
-        # Build cells — 4 columns
         COLS = 4
         for idx, fpath in enumerate(self._frames):
             cell = PickerThumbCell(idx, fpath.name, self._grid_container)
+            cell.checked = idx not in self._unchecked
             cell.toggled.connect(lambda _idx, _checked: self._update_count())
             row, col = divmod(idx, COLS)
             self._grid_layout.addWidget(cell, row, col)
             self._cells.append(cell)
 
-        # Count label
         self._count_lbl = QLabel()
         layout.addWidget(self._count_lbl)
 
-        # Auto-reference row
         ref_row = QHBoxLayout()
         self._auto_ref_cb = QCheckBox("Auto-build reference from selection")
         self._auto_ref_cb.setChecked(True)
@@ -241,7 +243,6 @@ class ImagePickerDialog(QDialog):
         ref_row.addStretch()
         layout.addLayout(ref_row)
 
-        # OK / Cancel buttons
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         cancel = QPushButton("Cancel")
@@ -273,7 +274,7 @@ class ImagePickerDialog(QDialog):
         n = len(self.selected_indices())
         self._count_lbl.setText(f"{n} / {len(self._frames)} selected")
 
-    # ── Toolbar actions ──────────────────────────────────────────────
+    # Toolbar actions
     def _select_all(self) -> None:
         for cell in self._cells:
             cell.checked = True
@@ -297,28 +298,35 @@ class ImagePickerDialog(QDialog):
             cell.checked = cell.frame_idx % n == 0
         self._update_count()
 
-    # ── Public API ───────────────────────────────────────────────────
+    # Public API
     def selected_indices(self) -> list[int]:
-        """Return sorted list of checked frame indices."""
+        """Return the indices of checked frames in ascending order."""
         return [cell.frame_idx for cell in self._cells if cell.checked]
 
     @property
     def selected_frames(self) -> list[Path]:
-        """Return list of checked frame paths."""
+        """Return the paths of checked frames."""
         return [self._frames[i] for i in self.selected_indices()]
 
     @property
     def auto_ref_enabled(self) -> bool:
-        """Return whether the auto-build reference checkbox is checked."""
+        """Return whether to build the reference image from the selection."""
         return self._auto_ref_cb.isChecked()
 
     @property
     def auto_ref_reducer(self) -> str:
-        """Return the selected reducer ('mean' or 'median')."""
+        """Return the temporal reducer, ``"mean"`` or ``"median"``."""
         return self._reducer_cb.currentText()
 
-    def closeEvent(self, event) -> None:
+    def _stop_loading(self) -> None:
         if self._worker is not None:
             self._worker.cancel()
             self._worker.wait()
+
+    def done(self, result: int) -> None:
+        self._stop_loading()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._stop_loading()
         super().closeEvent(event)

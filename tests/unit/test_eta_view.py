@@ -1,4 +1,5 @@
-"""Unit tests for ``openfcd.gui.renderers._eta_view`` helpers."""
+"""Unit tests for ``openfcd.core.eta_view`` helpers."""
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openfcd.gui.renderers._eta_view import compute_eta_color_range, crop_to_valid
+from openfcd.core.eta_view import compute_eta_color_range, crop_to_valid
 
 
 class TestComputeEtaColorRange:
@@ -40,8 +41,15 @@ class TestComputeEtaColorRange:
         eta = np.full((4, 4), np.nan)
         viz = SimpleNamespace(eta_vmin_mm=None, eta_vmax_mm=None)
         vmin, vmax = compute_eta_color_range(eta, viz)
-        assert np.isfinite(vmin) and np.isfinite(vmax)
-        assert vmin < vmax
+        assert vmin == -1.0
+        assert vmax == 1.0
+
+    def test_all_zero_returns_non_degenerate_defaults(self) -> None:
+        eta = np.zeros((4, 4))
+        viz = SimpleNamespace(eta_vmin_mm=None, eta_vmax_mm=None)
+        vmin, vmax = compute_eta_color_range(eta, viz)
+        assert vmin == -1.0
+        assert vmax == 1.0
 
     def test_diverging_false_uses_low_percentile(self) -> None:
         eta = np.linspace(-1.0, 1.0, 100).reshape(10, 10)

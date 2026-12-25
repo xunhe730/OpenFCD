@@ -1,4 +1,4 @@
-"""Central icon registry with theme-aware QIcon factory for OpenFCD GUI."""
+"""Icon registry and factory for theme-tinted and application icons."""
 
 from pathlib import Path
 from typing import Final
@@ -8,10 +8,6 @@ from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 
 from openfcd.gui import tokens
-
-# ---------------------------------------------------------------------------
-# Icon name constants
-# ---------------------------------------------------------------------------
 
 ICON_NEW: Final = "note_add"
 ICON_OPEN: Final = "folder_open"
@@ -65,24 +61,12 @@ ICON_NAMES: Final = [
     ICON_SCHEDULE,
 ]
 
-# ---------------------------------------------------------------------------
-# Path resolution
-# ---------------------------------------------------------------------------
-
 ICONS_DIR: Final = Path(__file__).parent / "resources" / "icons"
 BRAND_DIR: Final = Path(__file__).parent / "resources" / "brand"
 APP_ICON_PATH: Final = BRAND_DIR / "app_icon.svg"
 LOGO_MARK_PATH: Final = BRAND_DIR / "logo_mark.svg"
 
-# ---------------------------------------------------------------------------
-# Caching
-# ---------------------------------------------------------------------------
-
 _icon_cache: dict[str, QIcon] = {}
-
-# ---------------------------------------------------------------------------
-# Theme change hook
-# ---------------------------------------------------------------------------
 
 
 def _on_theme_change() -> None:
@@ -92,20 +76,9 @@ def _on_theme_change() -> None:
 
 tokens.on_theme_changed(_on_theme_change)
 
-# ---------------------------------------------------------------------------
-# Icon factory
-# ---------------------------------------------------------------------------
-
 
 def _create_icon(name: str) -> QIcon:
-    """Load an SVG, tint it with the current theme color, and return a QIcon.
-
-    Args:
-        name: Icon name (without extension), e.g. "note_add".
-
-    Returns:
-        A theme-tinted QIcon at 24x24 pixels.
-    """
+    """Load the named SVG and return it as a 24 px icon in the theme color."""
     svg_path = str(ICONS_DIR / f"{name}.svg")
     icon_color = tokens.TEXT_SECONDARY
 
@@ -123,16 +96,9 @@ def _create_icon(name: str) -> QIcon:
 
 
 def get_icon(name: str) -> QIcon:
-    """Return a theme-aware QIcon for the given icon name.
+    """Return the cached, theme-tinted icon for ``name`` (an SVG file stem).
 
-    Icons are cached on first load. The cache is cleared automatically when
-    the theme changes via the tokens signal.
-
-    Args:
-        name: Icon name (without extension), e.g. "note_add".
-
-    Returns:
-        A themed QIcon.
+    The cache is cleared when the theme changes.
     """
     if name not in _icon_cache:
         _icon_cache[name] = _create_icon(name)

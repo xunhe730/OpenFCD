@@ -4,10 +4,22 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openfcd"
-version = "0.0.3"
-description = "Fast Checkerboard Demodulation desktop app for free-surface reconstruction"
+version = "0.1.0"
+description = "Measure the height of a liquid surface from video of a checkerboard"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Xingdong Zhang" }]
+keywords = ["fast checkerboard demodulation", "synthetic schlieren", "free surface", "fluid dynamics"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
@@ -17,9 +29,7 @@ dependencies = [
     "pydantic>=2.6",
     "ruamel.yaml>=0.18",
     "typer>=0.12",
-    "loky>=3.4",
     "matplotlib>=3.8",
-    "threadpoolctl>=3.0",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +43,11 @@ dev = [
     "ruff>=0.4",
 ]
 
+[project.urls]
+Repository = "https://github.com/xunhe730/OpenFCD"
+Issues = "https://github.com/xunhe730/OpenFCD/issues"
+Changelog = "https://github.com/xunhe730/OpenFCD/blob/main/CHANGELOG.md"
+
 [project.scripts]
 openfcd = "openfcd.cli:app"
 
@@ -44,6 +59,17 @@ addopts = "--tb=short"
 target-version = "py311"
 line-length = 100
 
+[tool.ruff.format]
+# Newer ruff versions also format the code blocks in Markdown files.
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests select a Qt/matplotlib backend before importing the package.
+"tests/**" = ["E402"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["openfcd"]
 
@@ -53,6 +79,10 @@ include = [
     "/tests",
     "/scripts",
     "/README.md",
+    "/docs",
+    "/CHANGELOG.md",
+    "/CITATION.cff",
     "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
     "/pyproject.toml",
 ]

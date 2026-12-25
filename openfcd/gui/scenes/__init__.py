@@ -1,8 +1,18 @@
-"""Scenes __init__ — re-export scene widgets."""
+"""Scene views, exported lazily.
 
-from openfcd.gui.scenes.run_monitor import RunMonitor
-from openfcd.gui.scenes.eta_map import EtaMap
-from openfcd.gui.scenes.image_list import ImageList
-from openfcd.gui.scenes.annotation import AnnotationScene
+Keep this initializer free of eager imports: it runs during main-window startup,
+and importing the matplotlib-backed ``EtaMap`` builds the font cache before any
+result scene is selected.
+"""
 
-__all__ = ["RunMonitor", "EtaMap", "ImageList", "AnnotationScene"]
+from __future__ import annotations
+
+__all__ = ["EtaMap"]
+
+
+def __getattr__(name: str):
+    if name == "EtaMap":
+        from openfcd.gui.scenes.eta_map import EtaMap
+
+        return EtaMap
+    raise AttributeError(name)

@@ -1,4 +1,5 @@
-"""`openfcd project` — project management subcommand group."""
+"""Implementation of the ``openfcd project`` commands."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -33,7 +34,7 @@ def project_info_cmd(
 def project_runs_cmd(
     project_path: Path = typer.Argument(...),
 ) -> None:
-    """List all runs with STALE status."""
+    """List all runs with their state."""
     store = FileSessionStore.open(project_path)
     runs = store.list_runs()
 
@@ -44,9 +45,11 @@ def project_runs_cmd(
 
     for run_info in runs:
         run_id = run_info["run_id"]
-        stale = "STALE" if store.is_stale(run_id) else "OK"
+        state = "STALE" if store.is_stale(run_id) else "OK"
+        if run_info.get("status") in {"error", "cancelled"} and not store.has_results(run_id):
+            state = run_info["status"].upper()
         fingerprint = run_info.get("config_fingerprint", "unknown")[:12]
-        typer.echo(f"  {run_id} [{stale}] fingerprint={fingerprint}...")
+        typer.echo(f"  {run_id} [{state}] fingerprint={fingerprint}...")
 
     store.close()
 

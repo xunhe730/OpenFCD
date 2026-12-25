@@ -1,19 +1,14 @@
-"""AC-B1: ``compute_frame`` invoked directly produces η byte-equal to the
+"""``compute_frame`` invoked directly produces η byte-equal to the
 ``ComputeStage`` η written into ``results.h5`` for the same frame."""
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 from skimage.io import imsave
 
-from openfcd.cli.cmd_run import (
-    ComputeStage,
-    PreprocessStage,
-    _build_geom_params,
-    _resolve_reference,
-)
 from openfcd.io.annotation import AnnotationSchema
 from openfcd.io.project import ProjectModel
 from openfcd.io.result import HDF5ResultStore
@@ -23,6 +18,8 @@ from openfcd.pipeline.frame import (
     build_frame_inputs,
     compute_frame,
 )
+from openfcd.pipeline.inputs import build_geom_params, resolve_reference
+from openfcd.pipeline.stages import ComputeStage, PreprocessStage
 
 
 def _checkerboard(size: int, shift: float = 0.0) -> np.ndarray:
@@ -42,7 +39,7 @@ def _make_one_frame_project(tmp: Path) -> tuple[ProjectModel, Path, Path]:
     proj = ProjectModel(
         format_version=0,
         name="parity",
-        created=datetime.now(timezone.utc).isoformat(),
+        created=datetime.now(UTC).isoformat(),
         geometry={
             "pattern_period_mm": 1.2,
             "optical_stack": {
@@ -74,14 +71,14 @@ def test_run_vs_preview_byte_equal(tmp_path: Path) -> None:
     proj, project_dir, frame_path = _make_one_frame_project(tmp_path)
     proj.to_yaml(project_dir / "project.yaml")
 
-    # --- preview path: build_frame_inputs + compute_frame, identical to GUI worker
-    geom = _build_geom_params(proj)
-    ref_img = _resolve_reference(proj, project_dir)
+    # Preview path: build_frame_inputs + compute_frame, identical to GUI worker
+    geom = build_geom_params(proj)
+    ref_img = resolve_reference(proj, project_dir)
     snapshot = FrameInputsSnapshot.from_session(AnnotationSchema(), proj, geom, ref_img)
     inputs = build_frame_inputs(snapshot, frame_path, fast_preview=True)
     preview = compute_frame(inputs)
 
-    # --- run path: ComputeStage end-to-end
+    # Run path: ComputeStage end-to-end
     run_dir = project_dir / "runs" / "run-parity"
     run_dir.mkdir(parents=True, exist_ok=True)
     rs = HDF5ResultStore.open(run_dir / "results.h5", mode="w")

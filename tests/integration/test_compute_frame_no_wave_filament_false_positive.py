@@ -1,10 +1,9 @@
-"""End-to-end guard: compute_frame on pure-wave def + clean ref must not NaN wave fronts.
+"""compute_frame on a pure-wave image with a clean reference must not mask wave fronts.
 
-Locks in the call-site contract at openfcd/pipeline/frame.py — that
-detect_filament_occluders is invoked on ref_ff, not def_ff. Reverting that
-single line MUST cause this test to fail; otherwise the regression guard
-is meaningless.
+Guards the call in openfcd/pipeline/frame.py that runs detect_filament_occluders
+on ref_ff, not def_ff. Passing def_ff instead must make this test fail.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -56,10 +55,9 @@ def test_compute_frame_pure_wave_no_nan_slivers() -> None:
     result = compute_frame(inputs)
     eta = np.asarray(result.eta_mm, dtype=np.float64)
     nan_count = int(np.isnan(eta).sum())
-    # Empirically calibrated discriminator: with the bug (def_ff), this scene
-    # produces ~940 NaN pixels (~1.43%); the fix (ref_ff) drives it to 0.
-    # The 100-pixel ceiling cleanly separates the two states while leaving
-    # headroom for legitimate edge effects on slightly different inputs.
+    # Empirical limit: running the detector on def_ff gives about 940 NaN pixels
+    # (1.43 %) for this scene, on ref_ff none. The margin above zero allows for
+    # edge effects.
     assert nan_count <= 100, (
         f"Pure-wave compute_frame produced {nan_count} NaN pixels "
         f"({100 * nan_count / eta.size:.3f}% of {eta.size}); expected <= 100. "

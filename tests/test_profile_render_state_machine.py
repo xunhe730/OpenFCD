@@ -1,11 +1,12 @@
-"""Unit tests for ProfileSceneView render state machine (Tier 1c).
+"""Unit tests for the ProfileSceneView render state machine.
 
 Covers:
 - Burst coalescing: 10 rapid _request_render calls → single __show_chart
 - Dirty-during-render reschedules correctly
-- Page-1 (annotator) resize does NOT trigger chart render
+- Page-1 (annotator) resize does not trigger chart render
 - Dirty rearm cap: after 3 rearms, final consume + logger.error + idle reset
 """
+
 from __future__ import annotations
 
 import os
@@ -28,6 +29,7 @@ def qapp():
 
 def _make_view(qapp):
     from openfcd.gui.scenes.profile_scene import ProfileSceneView
+
     view = ProfileSceneView()
     return view
 
@@ -38,21 +40,21 @@ def _flush_render(view):
     view._do_render()
 
 
-# ── Test 1: burst coalesces to a single __show_chart call ───────────────────
+# Test 1: burst coalesces to a single __show_chart call
+
 
 def test_request_render_coalesces_burst(qapp):
     """10 rapid _request_render() calls → __show_chart called exactly once."""
     view = _make_view(qapp)
     call_count = [0]
 
-    original = view._ProfileSceneView__show_chart
-
     def counting_show_chart(pos):
         call_count[0] += 1
         # Don't actually render — just record and set state to idle
         view._render_state = "idle"
         view._render_dirty_rearm_count = 0
-        import collections, time
+        import time
+
         view._render_state_log.append(
             (time.monotonic(), "rendering", "idle", "mock_render_complete")
         )
@@ -78,7 +80,8 @@ def test_request_render_coalesces_burst(qapp):
     view.close()
 
 
-# ── Test 2: dirty-during-render reschedules ──────────────────────────────────
+# Test 2: dirty-during-render reschedules
+
 
 def test_dirty_during_render_reschedules(qapp):
     """A _request_render() called mid-render marks dirty; finally reschedules."""
@@ -104,41 +107,20 @@ def test_dirty_during_render_reschedules(qapp):
     # Fire timer
     _flush_render(view)
 
-    # After the first __show_chart call, dirty was set → finally should have
-    # rearmed the timer (state = scheduled) OR (if rearm cap hit) idle.
-    # Since rearm_count starts at 0, first dirty → scheduled
-    log_entries = list(view._render_state_log)
-    transitions_from_rendering = [
-        (f, t, trigger)
-        for (_, f, t, trigger) in log_entries
-        if f == "rendering"
-    ]
-
-    # There should be a rendering→rendering (dirty branch log) OR
-    # rendering→scheduled (dirty_rearm branch)
-    dirty_branch_logged = any(
-        trigger == "request_render_dirty"
-        for (_, _, trigger) in transitions_from_rendering
-        if _ == "rendering"
-    )
-    # The log entry for dirty request
-    all_triggers = [trigger for (_, _, _, trigger) in log_entries]
-    assert "request_render_dirty" in all_triggers, (
-        f"Expected 'request_render_dirty' in state log; got: {all_triggers}"
-    )
-
-    # Final state should be scheduled (rearmed) or idle (cap hit)
-    assert view._render_state in {"scheduled", "idle"}, (
-        f"Expected scheduled or idle after dirty rearm; got {view._render_state!r}"
-    )
+    transitions = [entry[1:] for entry in view._render_state_log]
+    assert ("rendering", "rendering", "request_render_dirty") in transitions
+    assert ("rendering", "scheduled", "dirty_rearm") in transitions
+    assert view._render_state == "scheduled"
+    assert view._pending_idx == 99
 
     view.close()
 
 
-# ── Test 3: resize on page-1 (annotator) does NOT call __show_chart ─────────
+# Test 3: resize on page-1 (annotator) does not call __show_chart
+
 
 def test_resize_during_annotator_does_not_render_chart(qapp):
-    """While on page-1 (annotator), resizeEvent must NOT invoke __show_chart."""
+    """While on page-1 (annotator), resizeEvent must not invoke __show_chart."""
     from PyQt6.QtCore import QSize
     from PyQt6.QtGui import QResizeEvent
 
@@ -174,31 +156,15 @@ def test_resize_during_annotator_does_not_render_chart(qapp):
     view.close()
 
 
-# ── Test 4: dirty rearm cap ──────────────────────────────────────────────────
+# Test 4: dirty rearm cap
+
 
 def test_dirty_rearm_cap(qapp, caplog):
     """When _render_dirty_rearm_count reaches 3: final consume, logger.error, idle, reset."""
     view = _make_view(qapp)
 
-    call_count = [0]
-    original_show_chart = view._ProfileSceneView__show_chart
-
-    def intercepted_show_chart(pos):
-        call_count[0] += 1
-        # Keep marking dirty until the cap hits to force recursion
-        # The rearm cap is triggered in the finally block when count >= 3
-        # We simulate: every call (except the cap-triggered final one) sets dirty
-        current_rearm = view._render_dirty_rearm_count
-        if current_rearm < 3:
-            # Re-inject a dirty request mid-render
-            # Since state is "rendering", _request_render sets dirty=True
-            view._pending_render_dirty = True
-            view._pending_idx = pos + 1
-        # Call original to let finally block run
-        original_show_chart.__wrapped__(pos) if hasattr(original_show_chart, '__wrapped__') else None
-
-    # Instead of wrapping, we force the state directly:
-    # Set rearm count to 3 so the NEXT render immediately hits the cap.
+    # Force the state directly:
+    # Set rearm count to 3 so the next render immediately hits the cap.
     # The cap path: sees dirty=True + count>=3 → calls __show_chart(final_pos) recursively,
     # then logs error, sets idle, resets count.
 
@@ -212,15 +178,12 @@ def test_dirty_rearm_cap(qapp, caplog):
 
     with caplog.at_level(logging.ERROR, logger="openfcd.gui.scenes.profile_scene"):
         # Directly call __show_chart — cap path will fire immediately in finally
-        try:
-            view._ProfileSceneView__show_chart(42)
-        except Exception:
-            pass  # We expect no exception but guard anyway
+        view._ProfileSceneView__show_chart(42)
 
     # (a) Verify the extra __show_chart call happened (recursive final consume)
     # The cap code: calls self.__show_chart(final_pos) recursively
     # The recursive call increments nothing — it sees dirty=False + rearm reset
-    # We check state log for "rearm_cap_final_consume"
+    # The state log records "rearm_cap_final_consume".
     log_triggers = [t for (_, _, _, t) in view._render_state_log]
     assert "rearm_cap_final_consume" in log_triggers, (
         f"Expected 'rearm_cap_final_consume' in state log; got: {log_triggers}"
@@ -233,9 +196,7 @@ def test_dirty_rearm_cap(qapp, caplog):
     )
 
     # (c) Final state = idle, rearm reset to 0
-    assert view._render_state == "idle", (
-        f"Expected idle after cap; got {view._render_state!r}"
-    )
+    assert view._render_state == "idle", f"Expected idle after cap; got {view._render_state!r}"
     assert view._render_dirty_rearm_count == 0, (
         f"Expected rearm count reset to 0; got {view._render_dirty_rearm_count}"
     )

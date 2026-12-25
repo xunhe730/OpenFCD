@@ -1,4 +1,4 @@
-"""Tests for openfcd/pipeline/wave_stats_pipeline.py (v3 — per-frame layout)."""
+"""Tests for openfcd/pipeline/wave_stats_pipeline.py (per-frame layout)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,7 @@ from openfcd.io.annotation import (
 from openfcd.io.result import HDF5ResultStore
 from openfcd.pipeline.wave_stats_pipeline import compute_and_write_wave_stats
 
-
-# ── Fixtures ─────────────────────────────────────────────────────────────────
+# Fixtures
 
 
 H, W = 100, 300
@@ -69,10 +68,11 @@ def store_with_frames(tmp_path):
 def _eta_loader(store: HDF5ResultStore):
     def _load(batch: str, fid_str: str) -> np.ndarray:
         return store._file[f"batches/{batch}/frames/{fid_str}"][:]
+
     return _load
 
 
-# ── Test 1: basic write + h5 structure ───────────────────────────────────────
+# Test 1: basic write + h5 structure
 
 
 def test_basic_wave_stats_written(annotation, store_with_frames):
@@ -83,7 +83,6 @@ def test_basic_wave_stats_written(annotation, store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
 
@@ -109,7 +108,7 @@ def test_basic_wave_stats_written(annotation, store_with_frames):
             assert "heights" in seg
 
 
-# ── Test 2: wavelength approximately correct ─────────────────────────────────
+# Test 2: wavelength approximately correct
 
 
 def test_wavelength_approximately_correct(annotation, store_with_frames):
@@ -119,7 +118,6 @@ def test_wavelength_approximately_correct(annotation, store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
 
@@ -128,7 +126,7 @@ def test_wavelength_approximately_correct(annotation, store_with_frames):
         assert abs(wl - LAMBDA_MM) / LAMBDA_MM < 0.20
 
 
-# ── Test 3: no-op when wave_stats is None ────────────────────────────────────
+# Test 3: no-op when wave_stats is None
 
 
 def test_no_op_when_wave_stats_none(store_with_frames):
@@ -140,7 +138,6 @@ def test_no_op_when_wave_stats_none(store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
     assert ok is False
@@ -160,7 +157,6 @@ def test_no_op_when_profile_line_none(store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
     assert ok is False
@@ -182,13 +178,12 @@ def test_no_op_when_no_visible_segments(store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
     assert ok is False
 
 
-# ── Test 4: existing frames untouched ────────────────────────────────────────
+# Test 4: existing frames untouched
 
 
 def test_frames_unaffected(annotation, tmp_path):
@@ -204,7 +199,6 @@ def test_frames_unaffected(annotation, tmp_path):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=lambda b, fid: store._file[f"batches/{b}/frames/{fid}"][:],
     )
     assert ok is True
@@ -217,7 +211,7 @@ def test_frames_unaffected(annotation, tmp_path):
     store.close()
 
 
-# ── Test 5: segments_meta is JSON-decodable ──────────────────────────────────
+# Test 5: segments_meta is JSON-decodable
 
 
 def test_segments_meta_is_json(annotation, store_with_frames):
@@ -227,7 +221,6 @@ def test_segments_meta_is_json(annotation, store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
     meta_str = store._file["batches/test/wave_stats/frame_0"].attrs["segments_meta"]
@@ -238,7 +231,7 @@ def test_segments_meta_is_json(annotation, store_with_frames):
     assert labels == ["aft", "fore"]
 
 
-# ── Test 6: visibility filtering — invisible segments excluded ───────────────
+# Test 6: visibility filtering — invisible segments excluded
 
 
 def test_invisible_segment_excluded(store_with_frames):
@@ -262,7 +255,6 @@ def test_invisible_segment_excluded(store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
 
@@ -275,7 +267,7 @@ def test_invisible_segment_excluded(store_with_frames):
     assert frame_grp.attrs["n_segments"] == 2
 
 
-# ── Test 7: empty-frame skip ─────────────────────────────────────────────────
+# Test 7: empty-frame skip
 
 
 def test_frame_without_segments_is_skipped(store_with_frames):
@@ -293,7 +285,6 @@ def test_frame_without_segments_is_skipped(store_with_frames):
         store=store,
         batches=["test"],
         px_per_mm_by_batch={"test": PX_PER_MM},
-        body_polygons_by_batch_frame={"test": {}},
         eta_loader=_eta_loader(store),
     )
     assert ok is True
@@ -303,11 +294,12 @@ def test_frame_without_segments_is_skipped(store_with_frames):
     assert ws_grp.attrs["n_frames"] == 1
 
 
-# ── Test 8: sorted-order reproducibility ─────────────────────────────────────
+# Test 8: sorted-order reproducibility
 
 
 def _sha256_wave_stats_group(store: HDF5ResultStore, batch: str) -> str:
     import io as _io
+
     buf = _io.BytesIO()
     grp = store._file.get(f"batches/{batch}/wave_stats")
     if grp is None:
@@ -317,6 +309,7 @@ def _sha256_wave_stats_group(store: HDF5ResultStore, batch: str) -> str:
 
     def _visit(name, obj):
         import h5py
+
         if isinstance(obj, h5py.Dataset):
             items.append((name, obj[()].tobytes()))
 
@@ -340,12 +333,9 @@ def test_sorted_order_reproducibility(annotation, tmp_path):
             store=store,
             batches=batch_order,
             px_per_mm_by_batch={b: PX_PER_MM for b in batch_order},
-            body_polygons_by_batch_frame={b: {} for b in batch_order},
             eta_loader=lambda batch, fid: store._file[f"batches/{batch}/frames/{fid}"][:],
         )
-        digest = "".join(
-            _sha256_wave_stats_group(store, b) for b in sorted(batch_order)
-        )
+        digest = "".join(_sha256_wave_stats_group(store, b) for b in sorted(batch_order))
         store.close()
         return digest
 

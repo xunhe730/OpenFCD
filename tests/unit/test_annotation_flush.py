@@ -1,6 +1,9 @@
-"""AC-B5: flush_annotation_to_disk() writes in-memory annotation before Run.
-AC-B6: CLI run_cmd loads annotations/default.json into ctx["annotation"].
+"""Annotation hand-over to a run.
+
+The GUI flushes the in-memory annotation to disk before a run, and the CLI
+run_cmd loads annotations/default.json into ctx["annotation"].
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -19,9 +22,8 @@ def _make_project_dir(tmp_path: Path) -> Path:
     return project_dir
 
 
-# ---------------------------------------------------------------------------
-# AC-B5: GUI annotation flush
-# ---------------------------------------------------------------------------
+# GUI annotation flush
+
 
 class TestFlushAnnotationToDisk:
     def test_flush_writes_annotation_to_disk(self, tmp_path: Path) -> None:
@@ -29,7 +31,8 @@ class TestFlushAnnotationToDisk:
         from PyQt6.QtCore import QCoreApplication
 
         from openfcd.gui.controllers.session_controller import SessionController
-        from openfcd.io.annotation import AnnotationSchema, PolygonData, load as load_annotation
+        from openfcd.io.annotation import AnnotationSchema, PolygonData
+        from openfcd.io.annotation import load as load_annotation
 
         _app = QCoreApplication.instance() or QCoreApplication([])
 
@@ -64,6 +67,7 @@ class TestFlushAnnotationToDisk:
 
     def test_flush_returns_none_without_project(self) -> None:
         from PyQt6.QtCore import QCoreApplication
+
         from openfcd.gui.controllers.session_controller import SessionController
 
         _app = QCoreApplication.instance() or QCoreApplication([])
@@ -110,27 +114,25 @@ class TestFlushAnnotationToDisk:
         assert _FakeWorker.started
 
 
-# ---------------------------------------------------------------------------
-# AC-B6: CLI annotation load
-# ---------------------------------------------------------------------------
+# CLI annotation load
+
 
 class TestCliAnnotationLoad:
     def test_run_cmd_injects_annotation_into_ctx(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """run_cmd loads annotations/default.json and passes it in ctx["annotation"]."""
+        from openfcd.io.annotation import AnnotationSchema, PolygonData
+        from openfcd.io.annotation import save as save_annotation
         from openfcd.io.store import FileSessionStore
-        from openfcd.io.annotation import AnnotationSchema, PolygonData, save as save_annotation
 
         project_dir = tmp_path / "cli_ann_test.ofcd"
         store = FileSessionStore.new(project_dir, "cli_ann_test")
 
         img_dir = tmp_path / "frames"
         img_dir.mkdir()
-        imsave(str(img_dir / "ref.png"),
-               (np.ones((32, 32)) * 128).astype(np.uint8))
-        imsave(str(img_dir / "frame_000.png"),
-               (np.ones((32, 32)) * 120).astype(np.uint8))
+        imsave(str(img_dir / "ref.png"), (np.ones((32, 32)) * 128).astype(np.uint8))
+        imsave(str(img_dir / "frame_000.png"), (np.ones((32, 32)) * 120).astype(np.uint8))
 
         store.project.data.frames_dir = str(img_dir)
         store.project.data.pattern = "frame_*.png"
@@ -164,10 +166,10 @@ class TestCliAnnotationLoad:
                 captured_ctx.append(dict(ctx))
                 return iter([])
 
-        from openfcd.cli import cmd_run as cr
-        monkeypatch.setattr(cr, "PipelineRunner", _FakeRunner)
+        monkeypatch.setattr("openfcd.pipeline.runner.PipelineRunner", _FakeRunner)
 
         from typer.testing import CliRunner
+
         from openfcd.cli import app
 
         runner = CliRunner()

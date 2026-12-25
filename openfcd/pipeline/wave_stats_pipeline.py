@@ -1,10 +1,7 @@
-"""Shared wave-stats computation layer (v3) — called by CLI PostprocessStage
-and GUI _RunWorker / SessionController.recompute_wave_stats.
+"""Per-frame wave statistics of a run, shared by the pipeline and recomputation.
 
-v3 model: each frame carries its own independent list of WaveSegments.
-Frames without segments are skipped — no wave_stats group is written for
-them. The single-frame core ``compute_frame_wave_stats`` is unchanged; this
-module is pure orchestration that fans out by frame.
+Each frame has its own list of segments along the profile line; frames without
+visible segments get no group.
 
 HDF5 layout produced (per batch b)::
 
@@ -22,7 +19,7 @@ HDF5 layout produced (per batch b)::
         segments/{idx:04d}/   (one group per visible segment on that frame)
           attrs: s_lo_mm, s_hi_mm, label, color, visible (uint8)
           wavelength_mm     scalar float64
-          wavenumber_per_mm scalar float64
+          wavenumber_per_mm scalar float64   1/wavelength, not angular
           S_gamma_N_per_m   scalar float64   (3/4)·γ·k²·a²  (capillary, N/m)
           S_g_N_per_m       scalar float64   (1/4)·ρ·g·a²   (gravity,   N/m)
           S_cg_N_per_m      scalar float64   S_gamma + S_g  (total,     N/m)
@@ -30,16 +27,22 @@ HDF5 layout produced (per batch b)::
           troughs (n, 2) float64  columns: [s_mm, eta]
           heights (n,)   float64
 """
+
 from __future__ import annotations
 
 import json
-from typing import Callable
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 
 from openfcd.core.wave_stats import FrameWaveStats, compute_frame_wave_stats
 from openfcd.io.annotation import AnnotationSchema
-from openfcd.io.result import HDF5ResultStore
+from openfcd.io.result import (
+    HDF5ResultStore,
+    atomic_replace,
+    copy_skipping_wave_stats,
+)
 
 
 def compute_and_write_wave_stats(
@@ -47,14 +50,13 @@ def compute_and_write_wave_stats(
     store: HDF5ResultStore,
     batches: list[str],
     px_per_mm_by_batch: dict[str, float],
-    body_polygons_by_batch_frame: dict[str, dict[str, np.ndarray | None]],
     eta_loader: Callable[[str, str], np.ndarray],
 ) -> bool:
     """Compute and write per-frame wave statistics for every batch.
 
-    Returns ``True`` if at least one frame was written; ``False`` if no-op
-    (no wave_stats config, no profile_line, no segments_by_frame entries,
-    or every key maps to an empty/all-invisible list).
+    Frames whose eta cannot be loaded are skipped. Return True if any frame was
+    written, False without a wave_stats config, a profile line or visible
+    segments.
     """
     ws_cfg = annotation.wave_stats
     if ws_cfg is None:
@@ -78,18 +80,14 @@ def compute_and_write_wave_stats(
     for batch in sorted(batches):
         px_per_mm = float(px_per_mm_by_batch.get(batch, 1.0))
         ds_mm = 1.0 / max(px_per_mm, 1e-9)
-        poly_by_frame = body_polygons_by_batch_frame.get(batch, {})
 
         frame_ids: list[int] = sorted(store.list_frames(batch))
 
-        # Build per-frame payloads only for frames that have visible segments
         per_frame_payloads: dict[int, dict] = {}
         for fid in frame_ids:
             fid_str = str(fid)
             seg_list = ws_cfg.segments_for_frame(fid_str)
-            visible = [
-                (i, seg) for i, seg in enumerate(seg_list) if seg.visible
-            ]
+            visible = [(i, seg) for i, seg in enumerate(seg_list) if seg.visible]
             if not visible:
                 continue
             try:
@@ -97,15 +95,11 @@ def compute_and_write_wave_stats(
             except Exception:  # noqa: BLE001
                 continue
 
-            seg_tuples = [
-                (float(seg.s_lo_mm), float(seg.s_hi_mm)) for _, seg in visible
-            ]
-            poly_rc: np.ndarray | None = poly_by_frame.get(fid_str, None)
+            seg_tuples = [(float(seg.s_lo_mm), float(seg.s_hi_mm)) for _, seg in visible]
 
             result: FrameWaveStats = compute_frame_wave_stats(
                 eta=eta,
                 profile_line=profile_line_arg,
-                body_polygon_rc=poly_rc,
                 px_per_mm=px_per_mm,
                 segments=seg_tuples,
                 prominence_k=prominence_k,
@@ -129,22 +123,20 @@ def compute_and_write_wave_stats(
                         "S_g_N_per_m": float(seg_stats.S_g_N_per_m),
                         "S_cg_N_per_m": float(seg_stats.S_cg_N_per_m),
                         "peaks": (
-                            np.column_stack(
-                                [seg_stats.peaks_s_mm, seg_stats.peaks_eta]
-                            ).astype(np.float64)
+                            np.column_stack([seg_stats.peaks_s_mm, seg_stats.peaks_eta]).astype(
+                                np.float64
+                            )
                             if seg_stats.n_peaks > 0
                             else np.empty((0, 2), dtype=np.float64)
                         ),
                         "troughs": (
-                            np.column_stack(
-                                [seg_stats.troughs_s_mm, seg_stats.troughs_eta]
-                            ).astype(np.float64)
+                            np.column_stack([seg_stats.troughs_s_mm, seg_stats.troughs_eta]).astype(
+                                np.float64
+                            )
                             if seg_stats.n_troughs > 0
                             else np.empty((0, 2), dtype=np.float64)
                         ),
-                        "heights": np.asarray(
-                            seg_stats.peak_to_trough_heights, dtype=np.float64
-                        ),
+                        "heights": np.asarray(seg_stats.peak_to_trough_heights, dtype=np.float64),
                     }
                 )
                 seg_meta.append(
@@ -177,3 +169,54 @@ def compute_and_write_wave_stats(
         any_written = True
 
     return any_written
+
+
+# Distinct from the ".tmp" suffix used by HDF5ResultStore in write mode.
+_RECOMPUTE_TMP_SUFFIX = ".recompute.tmp"
+
+
+def recompute_into_existing_run(
+    h5_path: Path,
+    annotation: AnnotationSchema,
+) -> bool:
+    """Recompute the wave_stats groups of an existing ``results.h5``.
+
+    Copy the file without ``batches/*/wave_stats`` to a ``.recompute.tmp``
+    sibling, compute into the copy and atomically rename it over the original.
+
+    Return True if any frame was written. Otherwise remove the copy, leave the
+    original untouched and return False. I/O and HDF5 errors propagate; the
+    temporary file may then remain for the caller to remove.
+    """
+    tmp_path = h5_path.with_name(h5_path.name + _RECOMPUTE_TMP_SUFFIX)
+
+    copy_skipping_wave_stats(h5_path, tmp_path)
+
+    store = HDF5ResultStore.open_existing_for_append(tmp_path)
+    try:
+        batches = store.list_batches()
+
+        px_per_mm_by_batch: dict[str, float] = {}
+        for b in batches:
+            meta = store.read_batch_meta(b)
+            px_per_mm_by_batch[b] = float(meta.get("pixel_per_mm_median", 1.0))
+
+        def _eta_loader(batch: str, fid_str: str) -> np.ndarray:
+            return store.read_frame(batch, int(fid_str))
+
+        ok = compute_and_write_wave_stats(
+            annotation=annotation,
+            store=store,
+            batches=batches,
+            px_per_mm_by_batch=px_per_mm_by_batch,
+            eta_loader=_eta_loader,
+        )
+    finally:
+        store.close()
+
+    if not ok:
+        tmp_path.unlink(missing_ok=True)
+        return False
+
+    atomic_replace(tmp_path, h5_path)
+    return True

@@ -3,17 +3,19 @@
 These tests lock in that the eta heatmap (top axes) and the wave-height plot
 (bottom axes) occupy identical horizontal page extents (x0 + width in figure
 fraction), so that shared xlim translates to pixel-aligned x in both views.
-The previous bug: ax_map.set_aspect('equal', adjustable='box') shrunk the
-heatmap axes width while ax_profile kept the full assigned rect width, so the
-heatmap looked shorter than the profile and the body mask drifted sideways.
+The heatmap uses an equal aspect with adjustable='box', which can shrink its axes
+below the assigned rect. Unless the layout gives the profile the same effective
+width, the heatmap looks shorter than the profile and the body mask drifts
+sideways.
 """
+
 from __future__ import annotations
 
 import matplotlib.figure
 import numpy as np
 import pytest
 
-from openfcd.core.profile_composite import (
+from openfcd.core.profile import (
     build_profile_composite_context,
     render_profile_composite_context,
 )
@@ -57,13 +59,11 @@ def _make_context(
     )
 
 
-def _render_with_widget(fig_w_in: float, fig_h_in: float, ctx, monkeypatch, dpi: float = 100.0):
+def _render_with_widget(fig_w_in: float, fig_h_in: float, ctx, dpi: float = 100.0):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
     fig = matplotlib.figure.Figure(figsize=(fig_w_in, fig_h_in), dpi=dpi)
     FigureCanvasAgg(fig)
-    import openfcd.core.profile_composite as pc
-    monkeypatch.setattr(pc, "_figure_size_from_widget", lambda f, d: (fig_w_in, fig_h_in))
     render_profile_composite_context(ctx, fig=fig, layout_mode="preview")
     fig.canvas.draw()
     return fig
@@ -72,14 +72,14 @@ def _render_with_widget(fig_w_in: float, fig_h_in: float, ctx, monkeypatch, dpi:
 @pytest.mark.parametrize(
     "fig_w,fig_h",
     [
-        (10.0, 3.5),  # wide-short — bug case (widget shorter than equal-aspect needs)
-        (5.0, 7.0),   # tall-narrow
-        (8.0, 6.0),   # near-square
+        (10.0, 3.5),  # wide-short — widget shorter than the equal aspect needs
+        (5.0, 7.0),  # tall-narrow
+        (8.0, 6.0),  # near-square
     ],
 )
 def test_map_and_profile_axes_share_horizontal_extent(fig_w, fig_h, monkeypatch):
     ctx = _make_context()
-    fig = _render_with_widget(fig_w, fig_h, ctx, monkeypatch)
+    fig = _render_with_widget(fig_w, fig_h, ctx)
     ax_map = fig.axes[0]
     ax_profile = fig.axes[-1]
     pos_map = ax_map.get_position()
@@ -93,7 +93,7 @@ def test_map_and_profile_axes_share_horizontal_extent(fig_w, fig_h, monkeypatch)
 def test_body_mask_pixel_alignment_between_map_and_profile(monkeypatch):
     body_polygon_rc = [(35.0, 140.0), (35.0, 200.0), (45.0, 200.0), (45.0, 140.0)]
     ctx = _make_context(body_polygon_rc=body_polygon_rc)
-    fig = _render_with_widget(10.0, 4.0, ctx, monkeypatch)
+    fig = _render_with_widget(10.0, 4.0, ctx)
 
     ax_map = fig.axes[0]
     ax_profile = fig.axes[-1]

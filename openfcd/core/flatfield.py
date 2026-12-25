@@ -1,22 +1,21 @@
 """Flat-field correction for non-uniform illumination."""
+
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
 
-def flatfield_normalize(img: np.ndarray, sigma: float = 300.0,
-                        bg_src: np.ndarray | None = None) -> np.ndarray:
-    """Divide out a low-frequency background to flatten illumination.
+def flatfield_normalize(
+    img: np.ndarray, sigma: float = 300.0, bg_src: np.ndarray | None = None
+) -> np.ndarray:
+    """Divide out a Gaussian-blurred background to flatten illumination.
 
-    `sigma` should be much larger than the checkerboard period so the
-    background estimate does not eat into the carrier signal. For a
-    1.2 mm pattern at ~12 px/mm, the period is ~14 px; sigma=80 px is safe.
+    ``sigma`` (px) must be much larger than the checkerboard period so that the
+    background estimate does not remove carrier signal.
 
-    `bg_src`: if provided, the illumination envelope is estimated from this
-    image instead of from `img` itself.  Pass the reference image for both
-    reference and deformed calls so that both are divided by the *same*
-    background — illumination-induced contrast differences then cancel exactly
-    in the FCD phase difference, eliminating the taper/fftinvgrad saddle
-    artifact seen in ref-vs-ref self-tests.
+    The background is estimated from ``bg_src`` when given, else from ``img``.
+    Passing the reference image as ``bg_src`` for both the reference and the
+    deformed image divides both by the same background, so the correction itself
+    does not contribute to the FCD phase difference.
     """
     img = img.astype(np.float64)
     source = bg_src.astype(np.float64) if bg_src is not None else img

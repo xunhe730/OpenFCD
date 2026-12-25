@@ -1,15 +1,17 @@
-"""AC-B2: ``EtaHeatmapRenderer.render(mode='frame')`` and ``EtaMap.set_data``
+"""``EtaHeatmapRenderer.render(mode='frame')`` and ``EtaMap.set_data``
 share the same color-range and crop helpers, so given the same η array they
 produce equivalent rasterized images (same data after crop, same vmin/vmax,
 same colormap).
 """
+
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from types import SimpleNamespace
 
-from openfcd.gui.renderers._eta_view import compute_eta_color_range, crop_to_valid
+from openfcd.core.eta_view import compute_eta_color_range, crop_to_valid
 
 
 class _StubResults:
@@ -43,8 +45,9 @@ def test_profile_vs_preview_data_and_range_parity() -> None:
     results = _StubResults({0: eta}, mean=eta)
     viz = SimpleNamespace(eta_vmin_mm=None, eta_vmax_mm=None, cmap="RdBu_r")
 
-    # --- EtaHeatmapRenderer (frame mode) — render to an Axes we can inspect.
+    # EtaHeatmapRenderer (frame mode), rendered to an inspectable Axes
     import matplotlib
+
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
@@ -54,12 +57,16 @@ def test_profile_vs_preview_data_and_range_parity() -> None:
     EtaHeatmapRenderer().render(results, "default", viz, ax=ax, mode="frame", frame_idx=0)
     images = [im for im in ax.get_images()]
     assert images, "renderer must produce an AxesImage"
-    profile_data = images[0].get_array().filled(np.nan) if hasattr(images[0].get_array(), "filled") else np.asarray(images[0].get_array())
+    profile_data = (
+        images[0].get_array().filled(np.nan)
+        if hasattr(images[0].get_array(), "filled")
+        else np.asarray(images[0].get_array())
+    )
     profile_vmin, profile_vmax = images[0].get_clim()
     profile_cmap = images[0].get_cmap().name
     plt.close(fig)
 
-    # --- EtaMap.set_data path: equivalent helper outputs.
+    # EtaMap.set_data path: equivalent helper outputs.
     cropped = crop_to_valid(eta)
     map_vmin, map_vmax = compute_eta_color_range(cropped, viz, cmap="RdBu_r")
 

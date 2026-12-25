@@ -1,9 +1,29 @@
-from openfcd.io.project import ProjectModel
+"""Project files, annotations, images and HDF5 results."""
+
 from openfcd.io.annotation import (
-    AnnotationSchema, PolygonData, ROIData,
-    load as load_annotation, save as save_annotation,
-    annotation_to_mask, polygon_to_mask,
+    AnnotationSchema,
+    PolygonData,
+    ROIData,
 )
+from openfcd.io.annotation import (
+    load as load_annotation,
+)
+from openfcd.io.annotation import (
+    save as save_annotation,
+)
+from openfcd.io.image import scan_frames
+from openfcd.io.project import ProjectModel
 from openfcd.io.result import HDF5ResultStore
 from openfcd.io.store import FileSessionStore
-from openfcd.io.image import scan_frames, parse_frame_number, load_frame
+
+__all__ = [
+    "AnnotationSchema",
+    "FileSessionStore",
+    "HDF5ResultStore",
+    "PolygonData",
+    "ProjectModel",
+    "ROIData",
+    "load_annotation",
+    "save_annotation",
+    "scan_frames",
+]

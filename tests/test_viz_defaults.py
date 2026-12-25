@@ -1,9 +1,10 @@
 import numpy as np
 import pytest
+
 from openfcd.gui.scenes.viz_defaults import (
     eta_map_defaults,
-    rms_defaults,
     profile_defaults,
+    rms_defaults,
     scene_defaults,
 )
 
@@ -19,8 +20,9 @@ def test_eta_map_bidirectional():
 def test_eta_map_single_direction():
     eta = np.array([0.1, 0.2, 0.3, 0.4, 0.5])
     d = eta_map_defaults(eta)
-    assert d["cmap"] == "viridis"
-    assert d["vmin"] >= 0
+    assert d["cmap"] == "RdBu_r"
+    assert d["vmin"] == pytest.approx(-d["vmax"])
+    assert d["vmin"] < 0 < d["vmax"]
 
 
 def test_eta_map_no_data():
@@ -33,9 +35,16 @@ def test_eta_map_no_data():
 def test_eta_map_nan_only():
     eta = np.full(5, np.nan)
     d = eta_map_defaults(eta)
-    # no valid data — keep defaults
-    assert d["vmin"] is None
-    assert d["vmax"] is None
+    assert d["vmin"] == -1.0
+    assert d["vmax"] == 1.0
+
+
+def test_eta_map_zero_only_has_non_degenerate_symmetric_range():
+    eta = np.zeros((4, 4))
+    d = eta_map_defaults(eta)
+    assert d["cmap"] == "RdBu_r"
+    assert d["vmin"] == -1.0
+    assert d["vmax"] == 1.0
 
 
 def test_rms_defaults_vmin_zero():

@@ -1,15 +1,16 @@
-"""Run controller — wraps subprocess in QThread, emits StageEvent signals."""
+"""Run the processing pipeline in a background thread and report progress."""
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
+from openfcd.pipeline.base import CancelledError, CancelToken
+
 
 class StageEvent:
-    """Lightweight stage event parsed from pipeline JSON output."""
+    """Progress of one pipeline stage; ``progress`` is a fraction in [0, 1]."""
 
     def __init__(self, stage: str, progress: float, frame: int | None = None) -> None:
         self.stage = stage
@@ -18,11 +19,11 @@ class StageEvent:
 
 
 class _RunWorker(QThread):
-    """Background thread that runs `openfcd run --json`."""
+    """Run the preprocess, compute and postprocess stages off the UI thread."""
 
     stage_event = pyqtSignal(object)  # StageEvent
-    run_finished = pyqtSignal(str)    # run_id
-    run_failed = pyqtSignal(str)      # error message
+    run_finished = pyqtSignal(str)  # run_id
+    run_failed = pyqtSignal(str)  # error message
 
     def __init__(
         self,
@@ -36,131 +37,55 @@ class _RunWorker(QThread):
         self._workers = workers
         self._disabled_indices = disabled_indices
         self._frame_paths = tuple(frame_paths) if frame_paths is not None else None
-        self._process: subprocess.Popen | None = None
-        self._cancelled = False
-
-    def run(self) -> None:
-        from openfcd.cli.cmd_run import (
-            PreprocessStage,
-            ComputeStage,
-            PostprocessStage,
-            build_run_manifest,
-        )
-        from openfcd.io.store import FileSessionStore
-        from openfcd.io.result import HDF5ResultStore
-        from openfcd.pipeline.runner import PipelineRunner
-        from openfcd.pipeline.base import CancelToken, CancelledError
-
-        # Create cancel token
         self._cancel_token = CancelToken()
 
+    def run(self) -> None:
         try:
-            store = FileSessionStore.open(self._project_path)
-            project = store.project
-            run_id = "run-latest"
-
-            # Snapshot annotation before the run starts so in-flight GUI edits
-            # (e.g. user changes wave_stats config mid-run) do not cause races.
-            self._annotation_snapshot = store.annotation.model_copy(deep=True)
-
-            # Delete the previous run so results don't accumulate.
-            import shutil as _shutil
-            run_dir = store._dir / "runs" / run_id
-            if run_dir.exists():
-                _shutil.rmtree(run_dir)
-            run_dir.mkdir(parents=True, exist_ok=True)
-            result_store = HDF5ResultStore.open(run_dir / "results.h5", mode="w")
-
-            ctx: dict = {
-                "project": project,
-                "project_dir": store._dir,
-                "frames_dir": Path(project.data.frames_dir),
-                "pattern": project.data.pattern,
-                "frames_filter": None,
-                "run_id": run_id,
-                "result_store": result_store,
-                "batches_processed": [],
-                "frame_count": 0,
-                "frame_paths": [],
-                "annotation": self._annotation_snapshot,  # frozen snapshot, not live store.annotation
-                "workers": self._workers,
-                "disabled_frame_indices": self._disabled_indices,
-            }
-            if self._frame_paths is not None:
-                ctx["frame_paths_override"] = list(self._frame_paths)
-
-            stages = [PreprocessStage(), ComputeStage(), PostprocessStage()]
-            runner = PipelineRunner(stages, workers=self._workers if self._workers > 0 else -1)
-
-            exit_code = 0
-            for event in runner.iter(ctx, self._cancel_token):
-                if self._cancel_token.is_cancelled:
-                    exit_code = 1
-                
-                # Convert Pipeline event to GUI StageEvent
-                stage = event.stage or "unknown"
-                progress = event.progress if event.progress is not None else 0.0
-                frame = event.frame_idx
-                self.stage_event.emit(StageEvent(stage, progress, frame))
-
-                if event.kind == "error":
-                    exit_code = 2
-                    break
-                if event.kind == "cancel":
-                    exit_code = 1
-                    break
-
-            if self._cancel_token.is_cancelled:
-                exit_code = 1
-
+            run_id = self._run_pipeline()
         except CancelledError:
-            exit_code = 1
+            self.run_failed.emit("Run cancelled")
         except Exception as exc:
-            self.run_failed.emit(str(exc))
-            exit_code = 2
-        
+            self.run_failed.emit(str(exc) or type(exc).__name__)
+        else:
+            self.run_finished.emit(run_id)
+
+    def _run_pipeline(self) -> str:
+        """Run all stages, record the run in the project and return its ID."""
+        from openfcd.io.store import FileSessionStore
+        from openfcd.pipeline.runner import execute_run
+
+        # This store reads the project from disk, so GUI edits made during the
+        # run have no effect on it.
+        store = FileSessionStore.open(self._project_path)
+        run_id = "run-latest"
         try:
-            # Finalize run status
-            manifest = build_run_manifest(
-                project,
+            execute_run(
+                store,
                 run_id,
-                None,
-                self._workers,
-                "success" if exit_code == 0 else ("cancelled" if exit_code == 1 else "error"),
-                ctx,
+                settings=store.project.run,
+                workers=self._workers,
+                cancel=self._cancel_token,
+                on_event=lambda event: self.stage_event.emit(
+                    StageEvent(event.stage or "unknown", event.progress or 0.0, event.frame_idx)
+                ),
+                frame_paths=self._frame_paths,
+                disabled_frame_indices=self._disabled_indices,
             )
-            store.record_run(run_id, manifest)
-
-            if ctx.get("result_store") is not None:
-                try:
-                    result_store.close()
-                except Exception:
-                    pass
+        finally:
             store.close()
-
-            if exit_code == 0:
-                self.run_finished.emit(run_id)
-            elif exit_code == 1:
-                self.run_failed.emit("Run cancelled")
-            else:
-                self.run_failed.emit("Run failed with errors")
-
-        except Exception as exc:
-            self.run_failed.emit(str(exc))
+        return run_id
 
     def cancel(self) -> None:
-        """Signal the pipeline to cancel."""
-        self._cancelled = True
-        if hasattr(self, "_cancel_token"):
-            self._cancel_token.cancel()
+        """Request cancellation, also before the thread has started its work."""
+        self._cancel_token.cancel()
 
 
 class RunController(QObject):
-    """High-level controller for pipeline execution."""
+    """Start, cancel and monitor pipeline runs."""
 
-    stage_event = pyqtSignal(object)   # StageEvent
-    run_finished = pyqtSignal(str)     # run_id
-    run_failed = pyqtSignal(str)       # error message
+    stage_event = pyqtSignal(object)  # StageEvent
+    run_finished = pyqtSignal(str)  # run_id
+    run_failed = pyqtSignal(str)  # error message
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -178,10 +103,11 @@ class RunController(QObject):
         frame_paths: tuple[Path, ...] | list[Path] | None = None,
         session_controller=None,
     ) -> None:
-        """Start a pipeline run in background thread.
+        """Start a pipeline run in a background thread.
 
-        ``session_controller`` must be passed so annotation is flushed to disk
-        on the main thread before the worker opens its own store instance.
+        Pass ``session_controller`` so that the in-memory annotation is flushed
+        to disk on the main thread before the worker opens its own store. If a
+        run is already in progress, emit ``run_failed`` and return.
         """
         if self.is_running:
             self.run_failed.emit("Run already in progress")
@@ -199,10 +125,14 @@ class RunController(QObject):
         self._worker.finished.connect(self._on_worker_finished)
         self._worker.start()
 
-    def cancel(self) -> None:
-        """Cancel the current run."""
-        if self._worker is not None:
-            self._worker.cancel()
+    def cancel(self, *, wait_msec: int = 0) -> None:
+        """Request cancellation of the current run and wait up to ``wait_msec`` for it."""
+        worker = self._worker
+        if worker is None:
+            return
+        worker.cancel()
+        if wait_msec > 0:
+            worker.wait(wait_msec)
 
     def _on_worker_finished(self) -> None:
         self._worker = None

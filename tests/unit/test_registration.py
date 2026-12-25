@@ -1,10 +1,10 @@
 """Unit tests for openfcd.core.registration scale normalization."""
+
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
-from openfcd.core.registration import scale_normalize_reference, _mean_carrier_period_px
+from openfcd.core.registration import _mean_carrier_period_px, scale_normalize_reference
 
 
 def _make_checkerboard(shape: tuple, period: int) -> np.ndarray:
@@ -15,8 +15,9 @@ def _make_checkerboard(shape: tuple, period: int) -> np.ndarray:
 
 
 def _flatfield_carriers(img: np.ndarray):
-    from openfcd.core.flatfield import flatfield_normalize
     from openfcd.core.fcd import calculate_carriers
+    from openfcd.core.flatfield import flatfield_normalize
+
     ff = flatfield_normalize(img, sigma=max(img.shape) * 0.25)
     carriers = calculate_carriers(ff - ff.mean())
     return ff, carriers
@@ -34,7 +35,7 @@ class TestScaleNormalizeReference:
 
     def test_scale_less_than_one_returns_valid_crop(self):
         """scale < 1: aligned ref is smaller; valid_crop tells caller where to crop def."""
-        ref = _make_checkerboard((512, 512), period=32)   # larger period = ref zoomed out
+        ref = _make_checkerboard((512, 512), period=32)  # larger period = ref zoomed out
         def_raw = _make_checkerboard((512, 512), period=27)  # smaller period = def more zoomed in
         ref_ff, c_ref = _flatfield_carriers(ref)
         def_ff, c_def = _flatfield_carriers(def_raw)

@@ -1,4 +1,5 @@
 """Tests for SessionController.new_project() geometry initialization and last_run_id persistence."""
+
 from __future__ import annotations
 
 import tempfile
@@ -73,7 +74,8 @@ def test_new_project_custom_pattern_period(controller: SessionController) -> Non
         assert proj.geometry.pattern_period_mm == 0.8
 
 
-# ── last_run_id persistence tests ────────────────────────────────────────────
+# last_run_id persistence tests
+
 
 def test_last_run_id_round_trip() -> None:
     """save session with last_run_id, reopen, verify _last_run_id is restored."""
@@ -87,8 +89,8 @@ def test_last_run_id_round_trip() -> None:
         assert reopened._last_run_id == "abc123"
 
 
-def test_record_run_sets_last_run_id() -> None:
-    """record_run() updates _last_run_id to the recorded run's id."""
+def test_record_run_persists_last_run_id() -> None:
+    """record_run() persists the run so a later GUI open can restore it."""
     with tempfile.TemporaryDirectory() as tmp:
         project_dir = Path(tmp) / "rec.ofcd"
         store = FileSessionStore.new(project_dir, "rec")
@@ -96,6 +98,8 @@ def test_record_run_sets_last_run_id() -> None:
 
         store.record_run("run-xyz", {"status": "ok", "timestamp": "2026-01-01T00:00:00Z"})
         assert store._last_run_id == "run-xyz"
+        reopened = FileSessionStore.open(project_dir)
+        assert reopened.last_run_id == "run-xyz"
 
 
 def test_session_controller_last_run_id_property() -> None:

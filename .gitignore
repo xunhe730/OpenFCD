@@ -1,58 +1,32 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
 *.egg-info/
-*.egg
 build/
 dist/
-.eggs/
 .pytest_cache/
 .ruff_cache/
-.mypy_cache/
 .coverage
 htmlcov/
 
-# Virtual envs
+# Virtual environments
 .venv/
 venv/
-env/
 
-# macOS
+# Operating systems and editors
 .DS_Store
 ._*
-
-# Editor
+~$*
 .idea/
 .vscode/
 *.swp
-*~
-
-# OpenFCD runtime / local state
-*.ofcd/autosave/
-*.ofcd/runs/
-reference_built.npy
-
-# Claude Code / OMC local orchestration
-.omc/
-.claude/
-.omx/
-.sisyphus/
-.code-review-graph/
-
-# Local scratch
-test_crash*.py
-progress.txt
-scratch/
-tmp/
-tests/scratch/
-.gitnexus
 *.bak
-~$*
 
-# Internal dev / reference material — not for distribution or remote
-design/
-docs/
-AGENTS.md
-CLAUDE.md
-*.pptx
+# OpenFCD projects
+*.ofcd/
+
+# Local notes
+/docs/*
+!/docs/images/
+!/docs/method.md
+!/docs/parallel-execution.md

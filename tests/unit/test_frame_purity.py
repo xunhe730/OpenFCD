@@ -1,10 +1,11 @@
-"""AC-A2: ``openfcd/pipeline/frame.py`` is import-pure.
+"""``openfcd/pipeline/frame.py`` is import-pure.
 
 It must not (at runtime) import ``Session``, ``FileSessionStore``,
 ``HDF5ResultStore``, ``h5py``, ``pathlib.Path`` for non-typing use, or any
 ``openfcd.gui.*`` module. This is enforced by AST-scanning the module's
 top-level imports.
 """
+
 from __future__ import annotations
 
 import ast
@@ -24,12 +25,7 @@ FORBIDDEN_NAMES = {
 
 
 def _frame_module_path() -> Path:
-    return (
-        Path(__file__).resolve().parents[2]
-        / "openfcd"
-        / "pipeline"
-        / "frame.py"
-    )
+    return Path(__file__).resolve().parents[2] / "openfcd" / "pipeline" / "frame.py"
 
 
 def _walk_imports(tree: ast.AST):
@@ -39,12 +35,8 @@ def _walk_imports(tree: ast.AST):
     class _V(ast.NodeVisitor):
         def visit_If(self, node: ast.If) -> None:
             test = node.test
-            is_tc = (
-                (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING")
-                or (
-                    isinstance(test, ast.Attribute)
-                    and test.attr == "TYPE_CHECKING"
-                )
+            is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+                isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
             )
             type_checking_stack.append(bool(is_tc))
             for child in node.body:
@@ -82,7 +74,5 @@ def test_frame_module_has_no_forbidden_runtime_imports() -> None:
             violations.append(f"forbidden GUI module at runtime: {module}")
         for name in names:
             if name in FORBIDDEN_NAMES:
-                violations.append(
-                    f"forbidden symbol imported at runtime: {name} from {module!r}"
-                )
+                violations.append(f"forbidden symbol imported at runtime: {name} from {module!r}")
     assert not violations, "frame.py purity violations: " + "; ".join(violations)

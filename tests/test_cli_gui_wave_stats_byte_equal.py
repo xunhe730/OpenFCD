@@ -1,4 +1,4 @@
-"""AC-7 — wave_stats subtree determinism (v2 schema)."""
+"""Determinism of the wave_stats subtree."""
 
 from __future__ import annotations
 
@@ -18,8 +18,7 @@ from openfcd.io.annotation import (
 from openfcd.io.result import HDF5ResultStore
 from openfcd.pipeline.wave_stats_pipeline import compute_and_write_wave_stats
 
-
-# ── Test constants ───────────────────────────────────────────────────────────
+# Test constants
 
 H, W = 80, 300
 PX_PER_MM = 10.0
@@ -31,16 +30,14 @@ L_MM = (W - 1) / PX_PER_MM
 BATCH = "default"
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# Helpers
 
 
 def _make_eta(frame_idx: int) -> np.ndarray:
     cols = np.arange(W, dtype=np.float64)
     s_mm = cols / PX_PER_MM
     shift_mm = frame_idx * 0.3
-    eta_row = A0 * np.exp(-ALPHA * s_mm) * np.sin(
-        2.0 * np.pi * (s_mm - shift_mm) / LAMBDA_MM
-    )
+    eta_row = A0 * np.exp(-ALPHA * s_mm) * np.sin(2.0 * np.pi * (s_mm - shift_mm) / LAMBDA_MM)
     return np.tile(eta_row, (H, 1))
 
 
@@ -66,15 +63,12 @@ def _build_and_run(h5_path) -> None:
     store = HDF5ResultStore.open(h5_path, "w")
     for i in range(N_FRAMES):
         store.write_frame(BATCH, i, _make_eta(i), {"status": "ok"})
-    store.write_batch(
-        BATCH, data={}, meta={"pixel_per_mm_median": PX_PER_MM}
-    )
+    store.write_batch(BATCH, data={}, meta={"pixel_per_mm_median": PX_PER_MM})
     compute_and_write_wave_stats(
         annotation=_make_annotation(),
         store=store,
         batches=[BATCH],
         px_per_mm_by_batch={BATCH: PX_PER_MM},
-        body_polygons_by_batch_frame={BATCH: {}},
         eta_loader=lambda b, fid: store._file[f"batches/{b}/frames/{fid}"][:],
     )
     store.close()
@@ -105,7 +99,7 @@ def _sha256_wave_stats(h5_path, batch: str = BATCH) -> str:
     return hashlib.sha256(buf.getvalue()).hexdigest()
 
 
-# ── Tests ────────────────────────────────────────────────────────────────────
+# Tests
 
 
 def test_wave_stats_deterministic_double_run(tmp_path):
@@ -128,21 +122,28 @@ def test_wave_stats_subtree_structure(tmp_path):
             for idx in (0, 1):
                 seg = f[f"batches/{BATCH}/wave_stats/frame_{fid}/segments/{idx:04d}"]
                 for dataset in (
-                    "wavelength_mm", "wavenumber_per_mm",
-                    "S_gamma_N_per_m", "S_g_N_per_m", "S_cg_N_per_m",
-                    "peaks", "troughs", "heights",
+                    "wavelength_mm",
+                    "wavenumber_per_mm",
+                    "S_gamma_N_per_m",
+                    "S_g_N_per_m",
+                    "S_cg_N_per_m",
+                    "peaks",
+                    "troughs",
+                    "heights",
                 ):
                     assert dataset in seg
 
 
 def test_wave_stats_wavelength_shape(tmp_path):
-    """v3 stores wavelength_mm as scalar per frame (one frame group per frame)."""
+    """The per-frame layout stores wavelength_mm as a scalar in each frame group."""
     _build_and_run(tmp_path / "shape.h5")
 
     with h5py.File(tmp_path / "shape.h5", "r") as f:
         for fid in range(N_FRAMES):
             for idx in (0, 1):
-                wl = f[f"batches/{BATCH}/wave_stats/frame_{fid}/segments/{idx:04d}/wavelength_mm"][()]
+                wl = f[f"batches/{BATCH}/wave_stats/frame_{fid}/segments/{idx:04d}/wavelength_mm"][
+                    ()
+                ]
                 assert np.asarray(wl).ndim == 0
 
 

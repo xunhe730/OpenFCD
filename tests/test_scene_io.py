@@ -1,12 +1,13 @@
-from pathlib import Path
-from openfcd.io.scene import SceneSpec, SceneType, ProfileLine, load_scenes, save_scene, delete_scene
-import pytest
+from openfcd.io.scene import SceneSpec, SceneType, delete_scene, load_scenes, save_scene
 
 
 def test_scene_spec_round_trip():
     spec = SceneSpec(
-        id="s1", name="η wake", type=SceneType.ETA_MAP,
-        frame_indices=[0, 1, 2], created_at="2026-04-27T00:00:00Z"
+        id="s1",
+        name="η wake",
+        type=SceneType.ETA_MAP,
+        frame_indices=[0, 1, 2],
+        created_at="2026-04-27T00:00:00Z",
     )
     reloaded = SceneSpec.model_validate_json(spec.model_dump_json())
     assert reloaded.id == "s1"
@@ -45,7 +46,7 @@ def test_delete_removes_file(tmp_path):
     save_scene(spec, tmp_path)
     delete_scene("del1", tmp_path)
     assert not (tmp_path / "del1.json").exists()
-    delete_scene("del1", tmp_path)   # second call: silent
+    delete_scene("del1", tmp_path)  # second call: silent
 
 
 def test_load_empty_dir(tmp_path):

@@ -1,4 +1,5 @@
 """Test that NewProjectWizard reads and writes UserPrefs."""
+
 from __future__ import annotations
 
 import os

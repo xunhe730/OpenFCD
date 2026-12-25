@@ -1,4 +1,5 @@
 import os
+import time
 
 import numpy as np
 import pytest
@@ -18,6 +19,7 @@ def qapp():
 @pytest.fixture(scope="module")
 def profile_view(qapp):
     from openfcd.gui.scenes.profile_scene import ProfileSceneView
+
     w = ProfileSceneView()
     yield w
     w.close()
@@ -26,6 +28,7 @@ def profile_view(qapp):
 @pytest.fixture(scope="module")
 def line_annotator(qapp):
     from openfcd.gui.scenes.profile_scene import _LineAnnotator
+
     a = _LineAnnotator()
     a.resize(200, 200)
     yield a
@@ -43,6 +46,22 @@ def _flush_render(view) -> None:
     """
     view._render_timer.stop()
     view._do_render()
+
+
+def _wait_for(qapp, predicate, timeout: float = 2.0) -> None:
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate()
+
+
+def _finish_async_profile_load(qapp, view, frame_idx: int) -> None:
+    _wait_for(qapp, lambda: frame_idx in view._eta_frames)
+    if view._render_state == "scheduled":
+        _flush_render(view)
 
 
 def test_profile_scene_view_loads(profile_view, tmp_path):
@@ -115,8 +134,8 @@ def test_profile_line_change_emits_updated_spec(profile_view, tmp_path):
 
 
 def test_profile_line_persists_after_save_reload(qapp, tmp_path):
-    from openfcd.gui.mainwindow import MainWindow
     from openfcd.gui.controllers.session_controller import SessionController
+    from openfcd.gui.mainwindow import MainWindow
     from openfcd.io.scene import ProfileLine, SceneSpec, SceneType
     from openfcd.io.store import FileSessionStore
 
@@ -146,7 +165,7 @@ def test_profile_line_persists_after_save_reload(qapp, tmp_path):
     reopened.close()
 
 
-def test_profile_scene_uses_composite_preview(profile_view, tmp_path):
+def test_profile_scene_uses_composite_preview(qapp, profile_view, tmp_path):
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.scene import ProfileLine, SceneSpec, SceneType
 
@@ -166,12 +185,165 @@ def test_profile_scene_uses_composite_preview(profile_view, tmp_path):
     )
     profile_view.load(spec, tmp_path)
     _flush_render(profile_view)
+    _finish_async_profile_load(qapp, profile_view, 7)
 
     assert len(profile_view._fig.axes) >= 3
     assert profile_view._fig.axes[2].get_xlabel() == "x (mm)"
 
 
-def test_profile_scene_marks_missing_spatial_calibration(profile_view, tmp_path):
+def test_profile_scene_defers_h5_frame_reads_until_render(
+    qapp, profile_view, tmp_path, monkeypatch
+):
+    from openfcd.io.result import HDF5ResultStore
+    from openfcd.io.scene import ProfileLine, SceneSpec, SceneType
+
+    run_dir = tmp_path / "runs" / "run-profile-lazy"
+    run_dir.mkdir(parents=True)
+    store = HDF5ResultStore.open(run_dir / "results.h5", "w")
+    for frame_idx in range(3):
+        store.write_frame(
+            "default",
+            frame_idx,
+            np.full((20, 30), frame_idx, dtype=float),
+            {"status": "ok", "frame_path": f"frame_{frame_idx:06d}.png"},
+        )
+    store.close()
+
+    original_read_frame = HDF5ResultStore.read_frame
+    read_calls: list[int] = []
+
+    def spy_read_frame(self, batch: str, frame_idx: int):
+        read_calls.append(int(frame_idx))
+        return original_read_frame(self, batch, frame_idx)
+
+    monkeypatch.setattr(HDF5ResultStore, "read_frame", spy_read_frame)
+
+    spec = SceneSpec(
+        id="p1",
+        name="profile",
+        type=SceneType.PROFILE,
+        frame_indices=[0, 1, 2],
+        run_id="run-profile-lazy",
+        profile_lines={
+            frame_idx: ProfileLine(p0=(10.0, 0.0), p1=(10.0, 29.0)) for frame_idx in range(3)
+        },
+    )
+    profile_view.load(spec, tmp_path)
+
+    assert read_calls == []
+
+    _flush_render(profile_view)
+    _wait_for(qapp, lambda: read_calls == [0])
+    if profile_view._render_state == "scheduled":
+        _flush_render(profile_view)
+    assert read_calls == [0]
+
+    profile_view._set_frame_pos(2)
+    profile_view._request_render(2)
+    _flush_render(profile_view)
+    _wait_for(qapp, lambda: read_calls == [0, 2])
+    if profile_view._render_state == "scheduled":
+        _flush_render(profile_view)
+
+    assert read_calls == [0, 2]
+
+
+def test_profile_scene_cache_miss_frame_read_is_background(
+    qapp,
+    profile_view,
+    tmp_path,
+    monkeypatch,
+):
+    from openfcd.io.result import HDF5ResultStore
+    from openfcd.io.scene import ProfileLine, SceneSpec, SceneType
+
+    run_dir = tmp_path / "runs" / "run-profile-async"
+    run_dir.mkdir(parents=True)
+    with HDF5ResultStore.open(run_dir / "results.h5", "w") as store:
+        store.write_frame("default", 0, np.ones((20, 30)), {"status": "ok"})
+
+    original_read_frame = HDF5ResultStore.read_frame
+
+    def slow_read_frame(self, batch: str, frame_idx: int):
+        time.sleep(0.25)
+        return original_read_frame(self, batch, frame_idx)
+
+    monkeypatch.setattr(HDF5ResultStore, "read_frame", slow_read_frame)
+
+    spec = SceneSpec(
+        id="p-async",
+        name="profile",
+        type=SceneType.PROFILE,
+        frame_indices=[0],
+        run_id="run-profile-async",
+        profile_lines={0: ProfileLine(p0=(10.0, 0.0), p1=(10.0, 29.0))},
+    )
+    profile_view.load(spec, tmp_path)
+
+    t0 = time.perf_counter()
+    _flush_render(profile_view)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.1
+    assert 0 not in profile_view._eta_frames
+    _finish_async_profile_load(qapp, profile_view, 0)
+    assert 0 in profile_view._eta_frames
+
+
+def test_profile_scene_coalesces_rapid_uncached_frame_requests(
+    profile_view,
+    tmp_path,
+    monkeypatch,
+):
+    class _RunningWorker:
+        def isRunning(self):
+            return True
+
+    started: list[tuple[int, int, int, int]] = []
+
+    def record_start(generation, request_id, frame_pos, frame_idx):
+        started.append((generation, request_id, frame_pos, frame_idx))
+        profile_view._frame_worker = _RunningWorker()
+
+    monkeypatch.setattr(profile_view, "_start_frame_worker", record_start)
+    monkeypatch.setattr(profile_view, "_can_load_frame", lambda _frame_idx: True)
+
+    profile_view._frame_load_generation += 1
+    profile_view._project_path = tmp_path
+    profile_view._profile_run_id = "run-profile-coalesce"
+    profile_view._available_frame_indices = {0, 1, 2, 3}
+    profile_view._eta_frames.clear()
+    profile_view._queued_frame_request = None
+    profile_view._frame_load_request_id = 0
+    profile_view._frame_worker = _RunningWorker()
+    profile_view._loading_frame_idx = 0
+
+    try:
+        profile_view._request_frame_load(1, 1)
+        profile_view._request_frame_load(2, 2)
+        profile_view._request_frame_load(3, 3)
+
+        assert started == []
+        assert profile_view._queued_frame_request == (
+            profile_view._frame_load_generation,
+            3,
+            3,
+            3,
+        )
+        assert profile_view._loading_frame_idx == 3
+
+        profile_view._frame_worker = None
+        profile_view._start_queued_frame_request()
+
+        assert started == [(profile_view._frame_load_generation, 3, 3, 3)]
+        assert profile_view._queued_frame_request is None
+    finally:
+        profile_view._frame_worker = None
+        profile_view._queued_frame_request = None
+        profile_view._loading_frame_idx = None
+
+
+def test_profile_scene_marks_missing_spatial_calibration(qapp, profile_view, tmp_path):
     from openfcd.io.result import HDF5ResultStore
     from openfcd.io.scene import ProfileLine, SceneSpec, SceneType
 
@@ -191,9 +363,12 @@ def test_profile_scene_marks_missing_spatial_calibration(profile_view, tmp_path)
     )
     profile_view.load(spec, tmp_path)
     _flush_render(profile_view)
+    _finish_async_profile_load(qapp, profile_view, 7)
 
     assert profile_view._frame_calibrations[7].source == "fallback_unverified"
-    assert any("Unverified spatial calibration" in t.get_text() for t in profile_view._fig.axes[0].texts)
+    assert any(
+        "Unverified spatial calibration" in t.get_text() for t in profile_view._fig.axes[0].texts
+    )
 
 
 def test_profile_apply_viz_switches_from_annotation_to_chart(profile_view, tmp_path):

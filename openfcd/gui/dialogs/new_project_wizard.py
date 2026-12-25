@@ -1,22 +1,32 @@
-"""New Project Wizard — 3-step dialog (Name & Path → Image source → Optical setup)."""
+"""Three-step wizard for creating a project: name and path, images, optical setup."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QStackedWidget,
-    QLineEdit, QPushButton, QLabel, QFileDialog, QComboBox,
-    QSpinBox, QGroupBox, QWidget, QDoubleSpinBox,
-)
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import QSize
 from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from openfcd.gui import tokens
-from openfcd.gui.icons import get_icon, ICON_ARROW_BACK, ICON_ARROW_FORWARD
+from openfcd.gui.icons import ICON_ARROW_BACK, ICON_ARROW_FORWARD, get_icon
 from openfcd.gui.preferences import UserPrefs, get_prefs
 
-# Hardcoded fallbacks for first-run when no prefs exist.
+# Defaults used when no preference is stored.
 _FALLBACK_PERIOD_MM = 1.2
 _FALLBACK_GLASS_MM = 3.0
 _FALLBACK_FLUID_MM = 12.0
@@ -25,7 +35,7 @@ _FALLBACK_PRESET = "pattern_below_window"
 
 
 class NewProjectWizard(QDialog):
-    """3-step wizard: Name & path → Image source & reference → Optical setup."""
+    """Collect the settings of a new project and remember them in the user preferences."""
 
     def __init__(self, parent=None, prefs: UserPrefs | None = None) -> None:
         super().__init__(parent)
@@ -62,18 +72,15 @@ class NewProjectWizard(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 
-        # Step indicator
         self._step_bar = QLabel()
         layout.addWidget(self._step_bar)
 
-        # Stacked content
         self._stack = QStackedWidget()
         self._build_step1()
         self._build_step2()
         self._build_step3()
         layout.addWidget(self._stack, 1)
 
-        # Navigation buttons
         btn_layout = QHBoxLayout()
         self._step_label = QLabel()
         self._step_label.setStyleSheet(f"color: {tokens.TEXT_MUTED}; font-size: 11px;")
@@ -102,7 +109,7 @@ class NewProjectWizard(QDialog):
 
         layout.addLayout(btn_layout)
 
-    # ── Step 1: Name & Path ─────────────────────────────────────────
+    # Step 1: name and path
     def _build_step1(self) -> None:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -140,7 +147,7 @@ class NewProjectWizard(QDialog):
         self._stack.addWidget(page)
         self._update_preview()
 
-    # ── Step 2: Image source & reference ────────────────────────────
+    # Step 2: image source
     def _build_step2(self) -> None:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -175,7 +182,7 @@ class NewProjectWizard(QDialog):
 
         self._stack.addWidget(page)
 
-    # ── Step 3: Optical setup ───────────────────────────────────────
+    # Step 3: optical setup
     def _build_step3(self) -> None:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -204,7 +211,12 @@ class NewProjectWizard(QDialog):
 
         self._glass_thickness = QDoubleSpinBox()
         self._glass_thickness.setRange(0.0, 100.0)
-        self._glass_thickness.setValue(self._prefs.last_glass_thickness_mm or _FALLBACK_GLASS_MM)
+        # The glass thickness may be zero, so the period, stored with it and never
+        # zero, tells whether a value is stored.
+        glass_stored = self._prefs.last_pattern_period_mm > 0
+        self._glass_thickness.setValue(
+            self._prefs.last_glass_thickness_mm if glass_stored else _FALLBACK_GLASS_MM
+        )
         self._glass_thickness.setSuffix(" mm")
         self._glass_thickness.setDecimals(2)
         form.addRow("Window glass:", self._glass_thickness)
@@ -229,17 +241,17 @@ class NewProjectWizard(QDialog):
 
         self._stack.addWidget(page)
 
-    # ── navigation ──────────────────────────────────────────────────
+    # Navigation
     def _update_nav(self) -> None:
         steps = ["Name & path", "Images", "Optical setup"]
         parts = []
         for i, label in enumerate(steps):
             if i == self._step:
-                parts.append(f"<b>{i+1}. {label}</b>")
+                parts.append(f"<b>{i + 1}. {label}</b>")
             elif i < self._step:
                 parts.append(f"<span style='color: {tokens.SUCCESS}'>✓ {label}</span>")
             else:
-                parts.append(f"<span style='color: {tokens.TEXT_MUTED}'>{i+1}. {label}</span>")
+                parts.append(f"<span style='color: {tokens.TEXT_MUTED}'>{i + 1}. {label}</span>")
         self._step_bar.setText(" &nbsp;→&nbsp; ".join(parts))
         self._step_label.setText(f"Step {self._step + 1} of 3")
 
@@ -248,7 +260,7 @@ class NewProjectWizard(QDialog):
 
         if self._step == 2:
             self._next_btn.setText("Create project")
-            self._next_btn.setIcon(QIcon())  # Clear icon for create button
+            self._next_btn.setIcon(QIcon())
         else:
             self._next_btn.setText("Next")
             self._next_btn.setIcon(get_icon(ICON_ARROW_FORWARD))
@@ -262,7 +274,7 @@ class NewProjectWizard(QDialog):
             self.accept()
 
     def persist_to_prefs(self) -> None:
-        """Save the wizard's current values back to UserPrefs."""
+        """Store the current values in the user preferences."""
         self._prefs.last_project_dir = self.project_location
         if self.image_folder:
             self._prefs.last_image_folder = self.image_folder
@@ -278,7 +290,7 @@ class NewProjectWizard(QDialog):
             self._step -= 1
             self._update_nav()
 
-    # ── helpers ─────────────────────────────────────────────────────
+    # Helpers
     def _update_preview(self) -> None:
         name = self.name_edit.text().strip() or "my_experiment"
         loc = self.location_edit.text().strip() or "."
@@ -309,12 +321,14 @@ class NewProjectWizard(QDialog):
     def _auto_detect_pattern(self, folder: str) -> None:
         """Fill the pattern field with the most common image type found in *folder*."""
         from openfcd.io.image import detect_pattern
+
         detected = detect_pattern(folder)
         self.pattern_edit.setText(detected)
 
     def _count_images(self, folder: str) -> None:
-        """Scan folder and show matched count; warn when nothing matches."""
+        """Show the number of files in *folder* that match the pattern."""
         from openfcd.io.image import scan_frames
+
         try:
             pattern = self.pattern_edit.text().strip() or "Img*.jpg"
             frames = scan_frames(folder, pattern)
@@ -324,7 +338,7 @@ class NewProjectWizard(QDialog):
                     f"color: {tokens.TEXT_MUTED}; font-family: {tokens.FONT_MONO}; font-size: 11px;"
                 )
             else:
-                self._image_count_label.setText(f"0 files — no match for \"{pattern}\"")
+                self._image_count_label.setText(f'0 files — no match for "{pattern}"')
                 self._image_count_label.setStyleSheet(
                     "color: #e05252; font-family: monospace; font-size: 11px;"
                 )
@@ -350,7 +364,7 @@ class NewProjectWizard(QDialog):
             }}
         """
 
-    # ── public accessors (read by MainWindow after accept) ──────────
+    # Public accessors, read after the dialog is accepted
     @property
     def project_name(self) -> str:
         return self.name_edit.text().strip() or "my_experiment"

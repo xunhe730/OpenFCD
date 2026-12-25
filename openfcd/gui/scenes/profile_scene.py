@@ -1,15 +1,12 @@
-"""Profile Scene view: per-frame line annotation + composite preview + wave-segment table (v2).
+"""Profile scene: line annotation, composite preview and wave-segment table.
 
-Render state machine (Tier 1c): the **only** full-figure repaint entry is
-``_request_render`` → debounced ``QTimer`` → ``_do_render`` → ``__show_chart``.
-``__show_chart`` is name-mangled to discourage direct external calls; a permanent
-``assert self._render_state == "rendering"`` at its entry plus the AST-grep
-whitelist test (see ``tests/test_overlay_whitelist_ast_grep.py``) enforce the
-invariant. Overlay-only paths (``_recompute_live_stats``) must not call
-``fig.clear``/``add_axes``/``add_subplot`` nor construct new Artists; they may
-only mutate existing artists via ``set_data``/``set_xy``/``set_offsets``/
-``set_array``.
+Full-figure repaints go through one path: ``_request_render`` starts a debounce
+timer, ``_do_render`` runs when it fires and calls ``__show_chart``. The
+name mangling and the assertion on ``_render_state`` keep other code from
+repainting directly. Statistics and segment updates (``_recompute_live_stats``)
+redraw overlay artists on the existing axes and never clear or add axes.
 """
+
 from __future__ import annotations
 
 import collections
@@ -18,7 +15,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PyQt6.QtCore import Qt, QPoint, QRectF, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -33,21 +30,102 @@ from PyQt6.QtWidgets import (
 )
 
 from openfcd.gui import tokens
+from openfcd.gui.controllers.run_result_loader import latest_run_with_results
 
 __all__ = ["ProfileSceneView"]
 
 _logger = logging.getLogger(__name__)
 
 
-# Local color cycle for wave-segment auto-assignment. Kept here (not imported
-# from controllers/) to avoid scenes→controllers upward dependency.
+# Colours assigned to wave segments. Defined here so scenes need not import
+# from controllers.
 _COLOR_CYCLE: tuple[str, ...] = (
-    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#7f7f7f",
+    "#bcbd22",
+    "#17becf",
 )
 
 
-# ── Module-level pure coordinate helpers ────────────────────────────────────
+class _ProfileFrameWorker(QThread):
+    """Read one eta frame and its spatial calibration off the GUI thread."""
+
+    result_ready = pyqtSignal(object)
+
+    def __init__(
+        self,
+        project_path: Path,
+        run_id: str,
+        frame_pos: int,
+        frame_idx: int,
+        generation: int,
+        request_id: int,
+        run_manifest: dict | None,
+        project_model: object | None,
+    ) -> None:
+        super().__init__()
+        self._project_path = project_path
+        self._run_id = str(run_id)
+        self._frame_pos = int(frame_pos)
+        self._frame_idx = int(frame_idx)
+        self._generation = int(generation)
+        self._request_id = int(request_id)
+        self._run_manifest = run_manifest
+        self._project_model = project_model
+
+    def run(self) -> None:
+        eta = None
+        frame_name = None
+        calibration = None
+        error = None
+        try:
+            if self.isInterruptionRequested():
+                return
+            from openfcd.core.profile import resolve_spatial_calibration
+            from openfcd.io.result import HDF5ResultStore
+
+            h5_path = self._project_path / "runs" / self._run_id / "results.h5"
+            store = HDF5ResultStore.open(h5_path, "r")
+            try:
+                eta = np.asarray(store.read_frame("default", self._frame_idx), dtype=np.float64)
+                if eta.ndim != 2 or eta.size <= 1:
+                    raise ValueError("the run stored no height field for it")
+                attrs = store.read_frame_attrs("default", self._frame_idx)
+                frame_path = attrs.get("frame_path")
+                if frame_path:
+                    frame_name = Path(str(frame_path)).name
+                calibration = resolve_spatial_calibration(
+                    store,
+                    "default",
+                    self._frame_idx,
+                    self._run_manifest,
+                    self._project_model,
+                )
+            finally:
+                store.close()
+        except Exception as exc:
+            eta = None
+            error = str(exc)
+        if self.isInterruptionRequested():
+            return
+        self.result_ready.emit(
+            {
+                "generation": self._generation,
+                "request_id": self._request_id,
+                "frame_pos": self._frame_pos,
+                "frame_idx": self._frame_idx,
+                "eta": eta,
+                "frame_name": frame_name,
+                "calibration": calibration,
+                "error": error,
+            }
+        )
 
 
 def widget_to_rowcol(
@@ -55,7 +133,7 @@ def widget_to_rowcol(
     image_shape: tuple[int, int],
     image_rect: QRectF,
 ) -> tuple[float, float] | None:
-    """Convert widget pixel pos to (row, col) image coordinates."""
+    """Convert a widget position to (row, col) image pixels, or None if outside."""
     h, w = image_shape
     if not image_rect.contains(float(pos.x()), float(pos.y())):
         return None
@@ -72,7 +150,7 @@ def rowcol_to_widget(
     image_shape: tuple[int, int],
     image_rect: QRectF,
 ) -> QPoint:
-    """Convert (row, col) image coordinates to widget pixel pos."""
+    """Convert (row, col) image pixels to a widget position."""
     h, w = image_shape
     row, col = point
     x = image_rect.left() + (col / max(1, w - 1)) * image_rect.width()
@@ -80,15 +158,13 @@ def rowcol_to_widget(
     return QPoint(int(round(x)), int(round(y)))
 
 
-# ── _LineAnnotator (unchanged: profile-line draw widget) ────────────────────
-
-
 class _LineAnnotator(QWidget):
-    """Image canvas that lets the user drag-draw one profile line."""
+    """Image canvas on which one profile line is drawn by dragging."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._image: np.ndarray | None = None
+        self._message = ""
         self._pixmap: QPixmap | None = None
         self._image_rect = QRectF()
         self._line_start: QPoint | None = None
@@ -98,8 +174,10 @@ class _LineAnnotator(QWidget):
         self.setMinimumSize(200, 200)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-    def set_image(self, image: np.ndarray | None) -> None:
+    def set_image(self, image: np.ndarray | None, message: str = "") -> None:
+        """Show ``image``, or ``message`` if there is none."""
         self._image = image
+        self._message = message
         self._pixmap = self._make_pixmap(image)
         self._update_image_rect()
         self.update()
@@ -111,7 +189,7 @@ class _LineAnnotator(QWidget):
             from matplotlib import colormaps
             from matplotlib.colors import Normalize
 
-            from openfcd.gui.renderers._eta_view import (
+            from openfcd.core.eta_view import (
                 compute_eta_color_range,
                 crop_to_valid,
             )
@@ -184,7 +262,10 @@ class _LineAnnotator(QWidget):
         return self._line_committed
 
     def mousePressEvent(self, ev: QMouseEvent) -> None:
-        if ev.button() == Qt.MouseButton.LeftButton and self._widget_to_rowcol(ev.pos()) is not None:
+        if (
+            ev.button() == Qt.MouseButton.LeftButton
+            and self._widget_to_rowcol(ev.pos()) is not None
+        ):
             self._drawing = True
             self._line_start = ev.pos()
             self._line_end = ev.pos()
@@ -215,7 +296,11 @@ class _LineAnnotator(QWidget):
             painter.drawPixmap(self._image_rect, self._pixmap, QRectF(self._pixmap.rect()))
         else:
             painter.setPen(QColor(tokens.TEXT_MUTED))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No eta frame")
+            painter.drawText(
+                self.rect(),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self._message,
+            )
 
         line = None
         if self._drawing and self._line_start and self._line_end:
@@ -235,37 +320,34 @@ class _LineAnnotator(QWidget):
                 painter.drawEllipse(p, 5, 5)
 
 
-# ── ProfileSceneView ────────────────────────────────────────────────────────
-
-
 class ProfileSceneView(QWidget):
-    """Profile scene: composite figure + wave-segment table + segment-collect interaction."""
+    """Composite profile figure with a wave-segment table and segment picking."""
 
     scene_changed = pyqtSignal(object)
-    profile_line_changed = pyqtSignal(object)       # ProfileLineData | None
-    wave_stats_config_changed = pyqtSignal(object)  # WaveStatsConfig
-    wave_segment_added = pyqtSignal(object)         # WaveSegment
-    wave_segment_edited = pyqtSignal(int, object)   # (idx, WaveSegment)
-    wave_segment_deleted = pyqtSignal(int)
-    live_stats_changed = pyqtSignal(object)         # FrameWaveStats | None
 
-    # Debounce window for the render coalescer. 48 ms = 3 frames @60 Hz /
-    # 6 frames @120 Hz ProMotion. See draft-plan.md §Principle 2.
+    # Debounce window for coalescing render requests.
     _RENDER_DEBOUNCE_MS: int = 48
 
     def __init__(self, parent=None, session_controller=None) -> None:
         super().__init__(parent)
-        # When supplied, the scene borrows the live in-memory annotation and
-        # ProjectModel from SessionController instead of re-reading them from
-        # disk on every load(). This keeps in-memory edits (profile_line,
-        # wave_stats segments) alive across scene switches. Test fixtures and
-        # legacy callers pass None and fall back to the disk-read path.
+        # With a session controller, the scene uses its live annotation and
+        # project so unsaved edits survive scene switches. Without one, load()
+        # reads them from disk.
         self._session = session_controller
         self._spec = None
         self._project_path: Path | None = None
-        self._eta_frames: dict[int, np.ndarray] = {}
+        self._eta_frames: collections.OrderedDict[int, np.ndarray] = collections.OrderedDict()
         self._frame_names: dict[int, str] = {}
         self._frame_calibrations: dict[int, object] = {}
+        self._frame_errors: dict[int, str] = {}  # frames whose read failed; not retried
+        self._available_frame_indices: set[int] | None = None
+        self._profile_run_id: str | None = None
+        self._eta_frame_cache_limit: int = 4
+        self._frame_worker: _ProfileFrameWorker | None = None
+        self._queued_frame_request: tuple[int, int, int, int] | None = None
+        self._loading_frame_idx: int | None = None
+        self._frame_load_generation = 0
+        self._frame_load_request_id = 0
         self._annotation = None
         self._project_model = None
         self._run_manifest: dict | None = None
@@ -274,35 +356,28 @@ class ProfileSceneView(QWidget):
         self._annotating_per_frame: bool = False
         self._active_segment_idx: int | None = None
 
-        # Matplotlib state: composite figure references and hover overlay artists
+        # Matplotlib state: composite figure and hover overlay artists
         self._fig = None
-        self._composite_axes: dict | None = None  # {"map", "profile"} after render
-        self._lower_ax = None                     # the 1D profile axis (segment-collect target)
+        self._lower_ax = None  # the 1D profile axis (segment-collect target)
         self._hover_vline = None
         self._hover_text = None
         self._segment_patches: list = []
-        self._peak_artists: list = []                # scatter artists for peaks/troughs
+        self._peak_artists: list = []  # scatter artists for peaks/troughs
         self._pending_first_x: float | None = None
-        self._live_frame_stats = None                # FrameWaveStats | None
-        # ── Render state machine (Tier 1c) ──────────────────────────
-        # State machine collapses same-frame multi-entry races into a single
-        # debounced repaint. Threading contract: ``_request_render``,
-        # ``_do_render``, and the ``_render_timer`` QTimer slot are ALL
-        # invoked on the Qt GUI main thread (Qt single-threaded GUI
-        # invariant); the ``deque`` therefore needs no lock. Background
-        # ``_RunWorker`` QThreads must hop back to the main thread via
-        # ``Qt.QueuedConnection`` signals before reaching ``_request_render``.
+        self._live_frame_stats = None  # FrameWaveStats | None
+        # Render state machine: coalesces requests from several sources into
+        # one debounced repaint. All of it runs on the GUI thread, so no lock is
+        # needed; background threads must reach _request_render through queued
+        # signals.
         self._render_state: str = "idle"  # ∈ {"idle", "scheduled", "rendering"}
         self._pending_render_dirty: bool = False
         self._render_dirty_rearm_count: int = 0
         self._render_state_log: collections.deque = collections.deque(maxlen=64)
 
-        # ── Top-level layout ────────────────────────────────────────
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Header: title + Edit Lines / Done + Collect Segment + status label
         header = QWidget()
         hl = QHBoxLayout(header)
         hl.setContentsMargins(12, 6, 12, 6)
@@ -318,9 +393,10 @@ class ProfileSceneView(QWidget):
         self._btn_done.clicked.connect(self._finish_annotation)
         self._btn_done.setVisible(False)
         hl.addWidget(self._btn_done)
-        self._btn_collect = QPushButton("采集波段")
+        self._btn_collect = QPushButton("Add Segment")
         self._btn_collect.setFixedHeight(24)
         self._btn_collect.setCheckable(True)
+        self._btn_collect.setToolTip("Mark a wave segment by clicking its two ends on the profile")
         self._btn_collect.toggled.connect(self._on_collect_toggled)
         hl.addWidget(self._btn_collect)
         self._status_lbl = QLabel("")
@@ -329,40 +405,33 @@ class ProfileSceneView(QWidget):
         hl.addWidget(self._status_lbl)
         layout.addWidget(header)
 
-        # ── Body: QStackedWidget — page 0 = composite+table splitter, page 1 = _LineAnnotator
+        # Body pages: 0 = chart and table splitter, 1 = line annotator.
         self._mode_stack = QStackedWidget()
         layout.addWidget(self._mode_stack, 1)
 
-        # Page 0: splitter (top = composite figure, bottom = wave-segment table).
-        # The whole splitter is the "chart widget" page for stack-currentWidget tests.
+        # Page 0: composite figure above the wave-segment table.
         self._chart_widget = QSplitter(Qt.Orientation.Vertical)
         self._chart_widget.setChildrenCollapsible(False)
-        self._splitter = self._chart_widget   # alias for clarity
         self._fig_panel = self._make_chart_widget()
         self._chart_widget.addWidget(self._fig_panel)
 
-        # Table panel
         from openfcd.gui.panels.wave_stats_table import WaveStatsTablePanel
+
         self._table_panel = WaveStatsTablePanel()
         self._table_panel.segmentClicked.connect(self._on_table_row_clicked)
         self._table_panel.segmentEdited.connect(self._on_table_segment_edited)
         self._table_panel.segmentDeleted.connect(self._on_table_segment_deleted)
         self._table_panel.visibilityToggled.connect(self._on_table_visibility_toggled)
-        self._table_panel.copyPreviousFrameRequested.connect(
-            self._on_copy_previous_frame_segments
-        )
-        self.live_stats_changed.connect(self._table_panel.set_live_stats)
+        self._table_panel.copyPreviousFrameRequested.connect(self._on_copy_previous_frame_segments)
         self._chart_widget.addWidget(self._table_panel)
         self._chart_widget.setStretchFactor(0, 3)
         self._chart_widget.setStretchFactor(1, 1)
 
         self._mode_stack.addWidget(self._chart_widget)  # 0
 
-        # Page 1: line annotator (Edit Lines mode)
         self._annotator = _LineAnnotator()
         self._mode_stack.addWidget(self._annotator)  # 1
 
-        # Slider row
         slider_row = QWidget()
         sr = QHBoxLayout(slider_row)
         sr.setContentsMargins(12, 4, 12, 4)
@@ -378,7 +447,7 @@ class ProfileSceneView(QWidget):
         sr.addWidget(self._slider, 1)
         layout.addWidget(slider_row)
 
-    # ── chart widget ──────────────────────────────────────────────────
+    # chart widget
 
     def _make_chart_widget(self) -> QWidget:
         container = QWidget()
@@ -387,6 +456,7 @@ class ProfileSceneView(QWidget):
         vl.setSpacing(0)
         try:
             from matplotlib.figure import Figure
+
             from openfcd.gui.widgets.mpl_canvas import CompactCanvas
 
             fig = Figure(figsize=(8.6, 4.2))
@@ -397,7 +467,7 @@ class ProfileSceneView(QWidget):
             canvas.updateGeometry()
             self._fig = fig
 
-            # Wire matplotlib event handlers for hover + segment-collect clicks
+            # Hover readout and segment picking.
             try:
                 canvas.mpl_connect("motion_notify_event", self._on_mpl_motion)
                 canvas.mpl_connect("button_press_event", self._on_mpl_click)
@@ -414,9 +484,14 @@ class ProfileSceneView(QWidget):
             vl.addWidget(lbl)
             return container
 
-    # ── lifecycle ─────────────────────────────────────────────────────
+    # lifecycle
 
     def load(self, spec, project_path: Path) -> None:
+        """Bind the scene spec and show its composite figure.
+
+        If the preferred frame has a profile line, it is shown. Otherwise the line
+        annotator opens on the first frame without a line, if there is one.
+        """
         self._spec = spec
         self._project_path = project_path
         self._title.setText(f"Profile — {spec.name}")
@@ -432,33 +507,37 @@ class ProfileSceneView(QWidget):
         self._btn_done.setVisible(False)
         self._btn_edit.setVisible(True)
         self._table_panel.set_annotation(self._annotation)
-        self._table_panel.set_h5_path(self._h5_path(), batch="default")
         self._sync_table_current_frame()
         missing_pos = self._first_missing_line_pos()
-        if missing_pos is not None:
+        keeps_frame = (
+            self._preferred_frame_pos is not None
+            and self._get_line_for_pos(initial_pos) is not None
+        )
+        if missing_pos is not None and not keeps_frame:
             self._set_frame_pos(missing_pos)
             self._enter_annotation()
         else:
             self._request_render(self._current_frame_pos)
 
     def _load_eta_frames(self) -> None:
-        self._eta_frames = {}
+        self._frame_load_generation += 1
+        self._retire_frame_worker()
+        self._eta_frames = collections.OrderedDict()
         self._frame_names = {}
         self._frame_calibrations = {}
+        self._frame_errors = {}
+        self._available_frame_indices = None
+        self._profile_run_id = None
+        self._loading_frame_idx = None
+        self._queued_frame_request = None
         spec = self._spec
         if spec is None or not self._project_path:
-            # No project bound — clear everything (session_controller may
-            # also be None or empty, but binding to its property is still
-            # safe since it returns None when its store is None).
+            # The session properties return None when nothing is open.
             self._annotation = self._session.annotation if self._session else None
             self._project_model = self._session.project if self._session else None
             self._run_manifest = None
             return
-        # Annotation + project: prefer the live in-memory copy from
-        # SessionController (the canonical owner — see
-        # `.omc/plans/wave-stats-scene-switch-rootcause.md`). Falls back to
-        # an own read-only FileSessionStore only when no session_controller
-        # was injected (test fixtures, legacy callers).
+        # Prefer the session's in-memory copies; otherwise read them from disk.
         if self._session is not None:
             self._annotation = self._session.annotation
             self._project_model = self._session.project
@@ -467,6 +546,7 @@ class ProfileSceneView(QWidget):
             self._project_model = None
             try:
                 from openfcd.io.store import FileSessionStore
+
                 session = FileSessionStore.open(self._project_path, read_only=True)
                 try:
                     self._annotation = session.annotation
@@ -475,13 +555,14 @@ class ProfileSceneView(QWidget):
                     session.close()
             except Exception:
                 pass
-        # Run manifest: runs are immutable snapshots — always disk-read.
+        # Runs are immutable snapshots, so the manifest is read from disk.
         self._run_manifest = None
         try:
             from openfcd.io.store import FileSessionStore
+
             session = FileSessionStore.open(self._project_path, read_only=True)
             try:
-                run_id_for_manifest = spec.run_id or self._latest_run_id(self._project_path)
+                run_id_for_manifest = spec.run_id or latest_run_with_results(self._project_path)
                 self._run_manifest = next(
                     (r for r in session.list_runs() if r.get("run_id") == run_id_for_manifest),
                     None,
@@ -490,65 +571,184 @@ class ProfileSceneView(QWidget):
                 session.close()
         except Exception:
             self._run_manifest = None
-        run_id = spec.run_id or self._latest_run_id(self._project_path)
+        run_id = spec.run_id or latest_run_with_results(self._project_path)
         if run_id is None:
             return
         h5_path = self._project_path / "runs" / run_id / "results.h5"
         if not h5_path.exists():
             return
+        self._profile_run_id = run_id
         from openfcd.io.result import HDF5ResultStore
+
         try:
             store = HDF5ResultStore.open(h5_path, "r")
-            from openfcd.core.profile_composite import resolve_spatial_calibration
-            available = set(store.list_frames("default"))
-            for idx in spec.frame_indices:
-                if idx in available:
-                    try:
-                        arr = store.read_frame("default", idx)
-                        self._eta_frames[idx] = np.asarray(arr, dtype=np.float64)
-                        attrs = store.read_frame_attrs("default", idx)
-                        frame_path = attrs.get("frame_path")
-                        if frame_path:
-                            self._frame_names[idx] = Path(str(frame_path)).name
-                        self._frame_calibrations[idx] = resolve_spatial_calibration(
-                            store,
-                            "default",
-                            idx,
-                            self._run_manifest,
-                            self._project_model,
-                        )
-                    except Exception:
-                        pass
-            store.close()
+            try:
+                self._available_frame_indices = set(store.list_frames("default"))
+            finally:
+                store.close()
         except Exception:
-            pass
+            self._available_frame_indices = None
 
-    @staticmethod
-    def _latest_run_id(project_path: Path) -> str | None:
-        runs_dir = project_path / "runs"
-        if not runs_dir.exists():
+    def _ensure_frame_loaded(self, frame_idx: int | None) -> np.ndarray | None:
+        """Return the cached eta frame, or None, without reading HDF5.
+
+        Scenes can span thousands of frames, so they are loaded on demand by
+        ``_request_frame_load`` to keep HDF5 reads off the GUI thread.
+        """
+        if frame_idx is None:
             return None
-        dirs = sorted(d.name for d in runs_dir.iterdir() if d.is_dir())
-        return dirs[-1] if dirs else None
+        if frame_idx in self._eta_frames:
+            self._eta_frames.move_to_end(frame_idx)
+            return self._eta_frames[frame_idx]
+        return None
+
+    def _can_load_frame(self, frame_idx: int | None) -> bool:
+        if frame_idx is None:
+            return False
+        if (
+            self._project_path is None
+            or self._profile_run_id is None
+            or frame_idx in self._frame_errors
+            or (
+                self._available_frame_indices is not None
+                and frame_idx not in self._available_frame_indices
+            )
+        ):
+            return False
+        h5_path = self._project_path / "runs" / self._profile_run_id / "results.h5"
+        return h5_path.exists()
+
+    def _cache_frame(
+        self,
+        frame_idx: int,
+        eta: np.ndarray,
+        frame_name: str | None,
+        calibration: object | None,
+    ) -> None:
+        self._eta_frames[frame_idx] = eta
+        self._eta_frames.move_to_end(frame_idx)
+        if frame_name:
+            self._frame_names[frame_idx] = frame_name
+        if calibration is not None:
+            self._frame_calibrations[frame_idx] = calibration
+        while len(self._eta_frames) > self._eta_frame_cache_limit:
+            self._eta_frames.popitem(last=False)
+
+    def _request_frame_load(self, frame_pos: int, frame_idx: int | None) -> None:
+        if (
+            frame_idx is None
+            or frame_idx in self._eta_frames
+            or not self._can_load_frame(frame_idx)
+        ):
+            return
+        self._frame_load_request_id += 1
+        if self._frame_worker is not None and self._frame_worker.isRunning():
+            self._queued_frame_request = (
+                self._frame_load_generation,
+                self._frame_load_request_id,
+                int(frame_pos),
+                int(frame_idx),
+            )
+            self._loading_frame_idx = int(frame_idx)
+            return
+        self._start_frame_worker(
+            self._frame_load_generation,
+            self._frame_load_request_id,
+            int(frame_pos),
+            int(frame_idx),
+        )
+
+    def _start_frame_worker(
+        self,
+        generation: int,
+        request_id: int,
+        frame_pos: int,
+        frame_idx: int,
+    ) -> None:
+        if self._project_path is None or self._profile_run_id is None:
+            return
+        self._loading_frame_idx = int(frame_idx)
+        worker = _ProfileFrameWorker(
+            self._project_path,
+            self._profile_run_id,
+            frame_pos,
+            frame_idx,
+            generation,
+            request_id,
+            self._run_manifest,
+            self._project_model,
+        )
+        self._frame_worker = worker
+        worker.result_ready.connect(self._on_frame_loaded)
+        worker.finished.connect(lambda worker=worker: self._on_frame_worker_finished(worker))
+        worker.start()
+
+    def _start_queued_frame_request(self) -> None:
+        if self._frame_worker is not None or self._queued_frame_request is None:
+            return
+        generation, request_id, frame_pos, frame_idx = self._queued_frame_request
+        self._queued_frame_request = None
+        if generation != self._frame_load_generation:
+            return
+        if frame_idx in self._eta_frames:
+            if frame_pos == self._current_frame_pos:
+                self._request_render(frame_pos)
+            return
+        self._start_frame_worker(generation, request_id, frame_pos, frame_idx)
+
+    def _on_frame_loaded(self, payload: dict) -> None:
+        if int(payload.get("generation", -1)) != self._frame_load_generation:
+            return
+        frame_idx = int(payload.get("frame_idx", -1))
+        eta = payload.get("eta")
+        if eta is not None:
+            self._cache_frame(
+                frame_idx,
+                np.asarray(eta, dtype=np.float64),
+                payload.get("frame_name"),
+                payload.get("calibration"),
+            )
+        else:
+            self._frame_errors[frame_idx] = str(payload.get("error") or "unknown error")
+        if frame_idx == self._loading_frame_idx:
+            self._loading_frame_idx = None
+        if int(payload.get("request_id", -1)) != self._frame_load_request_id:
+            return
+        frame_pos = int(payload.get("frame_pos", -1))
+        if frame_pos != self._current_frame_pos:
+            return
+        if self._mode_stack.currentIndex() == 0:
+            self._request_render(frame_pos)
+        else:
+            self._show_annotator_frame(frame_pos)
+
+    def _retire_frame_worker(self) -> None:
+        self._queued_frame_request = None
+        if self._frame_worker is not None:
+            self._frame_worker.requestInterruption()
+
+    def _on_frame_worker_finished(self, worker: _ProfileFrameWorker) -> None:
+        if worker is self._frame_worker:
+            self._frame_worker = None
+        worker.deleteLater()
+        self._start_queued_frame_request()
 
     def _on_slider_moved(self, idx: int) -> None:
-        # Label updates immediately (cheap, no figure work); the heavy
-        # full-figure repaint is coalesced through ``_request_render``.
+        # Update the label at once; the repaint is debounced.
         self._current_frame_pos = idx
+        self._leave_collect_mode()
         total = len(self._spec.frame_indices) if self._spec is not None else 0
         self._slider_lbl.setText(f"frame {idx}/{max(0, total - 1)}")
         self._request_render(idx)
 
     def _do_render(self) -> None:
-        """QTimer slot: drive ``scheduled → rendering → idle`` transition.
+        """Run the pending repaint when the debounce timer fires.
 
-        Page-1 (annotator) takes the lightweight path and does NOT enter
-        ``__show_chart``; page-0 transitions to ``rendering`` and calls
-        ``__show_chart``, which manages its own ``finally`` state cleanup.
+        The annotator page only refreshes its image and line; the chart page enters the
+        ``rendering`` state and calls ``__show_chart``.
         """
         pending = self._pending_idx
         if self._mode_stack.currentIndex() != 0:
-            # Annotator page: no figure work; just refresh the image.
             prev = self._render_state
             self._render_state = "idle"
             self._pending_render_dirty = False
@@ -558,19 +758,10 @@ class ProfileSceneView(QWidget):
             )
             self._show_annotator_frame(pending)
             return
-        # Page-0 chart path: transition into ``rendering`` and dispatch.
         prev = self._render_state
         self._render_state = "rendering"
-        self._render_state_log.append(
-            (time.monotonic(), prev, "rendering", "do_render_dispatch")
-        )
+        self._render_state_log.append((time.monotonic(), prev, "rendering", "do_render_dispatch"))
         self.__show_chart(pending)
-
-    def _on_slider(self, pos: int) -> None:
-        self._current_frame_pos = pos
-        total = len(self._spec.frame_indices) if self._spec is not None else 0
-        self._slider_lbl.setText(f"frame {pos}/{max(0, total - 1)}")
-        self._request_render(pos)
 
     def _set_frame_pos(self, pos: int) -> None:
         self._current_frame_pos = pos
@@ -578,29 +769,21 @@ class ProfileSceneView(QWidget):
         self._slider_lbl.setText(f"frame {pos}/{max(0, total - 1)}")
         if self._slider.value() != pos:
             self._slider.setValue(pos)
-        # Reset segment-collect mode so it does not bleed across frames.
-        if hasattr(self, "_btn_collect") and self._btn_collect.isChecked():
-            self._btn_collect.setChecked(False)
-        # Notify the table panel of the active frame so it renders the
-        # segment list for the new frame (per-frame wave-stats, v3).
+        self._leave_collect_mode()
         self._sync_table_current_frame()
 
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
-        # Coalesce rapid resize storms (window drag, splitter move, table-row
-        # add/remove that nudges the canvas height) into a single deferred
-        # render via the state machine. Page-1 (annotator) is skipped because
-        # the chart figure is not visible there.
+        # Debounce resize storms. The chart is hidden on the annotator page.
         if getattr(self, "_fig", None) is not None and self._mode_stack.currentIndex() == 0:
             self._request_render(self._current_frame_pos)
 
-    # ── Render state machine: single full-figure repaint entry ───────
+    # Render state machine: single full-figure repaint entry
 
     def _request_render(self, pos: int) -> None:
-        """Single full-figure repaint entry (state-machine driver).
+        """Schedule a debounced full-figure repaint of slider position ``pos``.
 
-        Threading contract: must be called on the Qt GUI main thread.
-        Background workers must hop via ``Qt.QueuedConnection`` signal.
+        Call only on the GUI thread; workers must go through a queued signal.
         """
         prev = self._render_state
         if self._render_state == "idle":
@@ -657,35 +840,24 @@ class ProfileSceneView(QWidget):
     def _profile_viz_params(self) -> dict:
         params = dict(self._spec.viz_params or {}) if self._spec is not None else {}
         params.pop("px_per_mm", None)
-        # In preview mode the renderer reads fig.get_size_inches() (Qt-synced
-        # from the canvas widget) and never writes it back, so the agg buffer
-        # always matches the on-screen widget rect. Don't inject figure_width/
-        # figure_height — that path was the root cause of the noisy uninited
-        # buffer leaking through when canvas size and figure size diverged.
+        # In preview mode the renderer keeps the figure size set by the Qt canvas
+        # and ignores figure_width and figure_height. A size that differs from the
+        # widget would leave uninitialized pixels in the Agg buffer.
         params["layout_mode"] = "preview"
         return params
 
     def __show_chart(self, pos: int) -> None:
-        """Full-figure repaint. **Permanent invariant**: must be entered in
-        ``rendering`` state via ``_do_render`` (or the rearm-cap final
-        consume); name-mangled (``_ProfileSceneView__show_chart``) so any
-        external call site immediately surfaces as ``AttributeError``.
+        """Repaint the whole figure for slider position ``pos``.
 
-        MUST NOT call any API that spins the Qt event loop — no
-        ``QApplication.processEvents``, no ``QEventLoop.exec``, no modal
-        dialogs. Spinning the loop here re-enters the state machine while
-        the figure is half-built and reintroduces the very race this
-        machine exists to suppress.
+        Call only in the ``rendering`` state. Nothing here may run the Qt event
+        loop (``processEvents``, ``QEventLoop.exec``, modal dialogs): that would
+        re-enter the state machine while the figure is half built.
         """
-        # Permanent invariant — kept in release builds (do NOT gate with
-        # ``__debug__``); state contract is the last line of defence
-        # against bypass routes that escape the AST-grep whitelist.
+        # Deliberately an unconditional assert: it guards against callers that
+        # bypass _request_render.
         assert self._render_state == "rendering"
-        # Backbuffer-flush root-cause fix (orthogonal to the state machine):
-        # explicitly clear the figure and drain pending agg events so the
-        # next add_axes pass renders into a clean buffer. Without this,
-        # axes rebuilt after a resize can leak old pixels at the next
-        # paintEvent even when entry races are serialised.
+        # Clear the figure and flush pending canvas events first; otherwise axes
+        # rebuilt after a resize can show stale pixels on the next paint.
         if self._fig is not None:
             self._fig.clear()
             try:
@@ -696,12 +868,19 @@ class ProfileSceneView(QWidget):
             if self._fig is None:
                 return
             frame_idx = self._frame_idx_at(pos)
-            eta = self._eta_frames.get(frame_idx) if frame_idx is not None else None
-            from openfcd.core.profile_composite import (
+            eta = self._ensure_frame_loaded(frame_idx)
+            if eta is None:
+                self._request_frame_load(pos, frame_idx)
+                self._show_chart_message(self._missing_frame_message(frame_idx))
+                self._sync_table_current_frame()
+                self._recompute_live_stats()
+                return
+            from openfcd.core.profile import (
                 build_profile_composite_context,
                 render_profile_composite_context,
                 resolve_body_polygon,
             )
+
             frame_name = self._frame_names.get(frame_idx) if frame_idx is not None else None
             body_polygon, body_source = resolve_body_polygon(self._annotation, frame_name)
             context = build_profile_composite_context(
@@ -718,7 +897,9 @@ class ProfileSceneView(QWidget):
             render_profile_composite_context(
                 context,
                 fig=self._fig,
-                frame_label=f"Profile Composite - frame {frame_idx}" if frame_idx is not None else None,
+                frame_label=f"Profile Composite - frame {frame_idx}"
+                if frame_idx is not None
+                else None,
             )
             # Reset overlay refs (matplotlib clears axes on render).
             self._lower_ax = self._detect_lower_axis()
@@ -726,25 +907,19 @@ class ProfileSceneView(QWidget):
             self._hover_text = None
             self._segment_patches = []
             self._peak_artists = []
-            # Resync the table panel's current frame so its row list reflects
-            # this frame's segments — slider handlers only update
-            # ``_current_frame_pos``, the canonical frame-change point is
-            # the debounced render.
+            # Slider handlers only move _current_frame_pos, so the table's
+            # segment list is brought up to date here.
             self._sync_table_current_frame()
-            # Single recompute path: this also redraws the segment/peak overlay
-            # on the freshly-built axes and schedules a canvas repaint.
+            # Also redraws the segment and peak overlay on the new axes.
             self._recompute_live_stats()
-            # After fig.clear()+add_axes(), force a synchronous draw so the agg
-            # buffer is committed at the current canvas size before Qt's next
-            # paintEvent — otherwise a stale buffer can leak through as
-            # uninited pixels around the new axes.
+            # Draw synchronously so the Agg buffer matches the canvas size before
+            # the next paintEvent.
             self._fig.canvas.draw()
         finally:
-            # Transition out of ``rendering``. If a ``_request_render`` came
-            # in mid-flight (dirty=True), rearm the timer (state→scheduled)
-            # up to ``_render_dirty_rearm_count < 3``; on cap, consume the
-            # final pending idx ONCE more and then force idle so we don't
-            # silently drop the user's most recent intent.
+            # Leave the rendering state. A request that arrived during the
+            # repaint restarts the timer; on the third in a row, render the
+            # latest position immediately and return to idle so that it is not
+            # lost.
             if self._pending_render_dirty:
                 self._render_dirty_rearm_count += 1
                 if self._render_dirty_rearm_count >= 3:
@@ -753,16 +928,12 @@ class ProfileSceneView(QWidget):
                     self._render_state_log.append(
                         (time.monotonic(), "rendering", "rendering", "rearm_cap_final_consume")
                     )
-                    # State remains "rendering" so the recursive call's
-                    # entry assert holds. The inner call's ``finally``
-                    # sees ``dirty=False`` and falls through to idle; we
-                    # then overwrite with our cap-finalised idle below.
+                    # The state stays "rendering" to satisfy the assertion in the
+                    # recursive call; it is reset to idle below.
                     try:
                         self.__show_chart(final_pos)
                     except Exception:
-                        _logger.exception(
-                            "rearm cap final consume failed at idx=%s", final_pos
-                        )
+                        _logger.exception("rearm cap final consume failed at idx=%s", final_pos)
                     _logger.error(
                         "render rearm cap reached at idx=%s; final frame may lag, "
                         "retrigger via slider/resize",
@@ -788,32 +959,58 @@ class ProfileSceneView(QWidget):
                 )
 
     def _detect_lower_axis(self):
-        """Detect which axis is the 1D η(x) subplot.
-
-        Uses the bottom-most axis on the figure as a heuristic.
-        """
+        """Return the lowest axis of the figure, taken to be the η(x) profile."""
         if self._fig is None:
             return None
         axes = self._fig.get_axes()
         if not axes:
             return None
-        # Pick the axis with the smallest y0 (= lowest on screen)
         return min(axes, key=lambda a: a.get_position().y0)
 
-    # ── Edit Lines flow (unchanged behaviour) ─────────────────────────
+    def _missing_frame_message(self, frame_idx: int | None) -> str:
+        """Say why the height field of ``frame_idx`` is not shown."""
+        if frame_idx is None:
+            return "This scene has no frames"
+        if self._profile_run_id is None:
+            return "No results yet. Run a computation first."
+        if frame_idx in self._frame_errors:
+            return f"Could not read frame {frame_idx}: {self._frame_errors[frame_idx][:160]}"
+        if self._can_load_frame(frame_idx):
+            return f"Loading frame {frame_idx}…"
+        return f"This run has no height field for frame {frame_idx}"
+
+    def _show_chart_message(self, message: str) -> None:
+        self._fig.clear()
+        ax = self._fig.add_subplot(111)
+        ax.set_axis_off()
+        ax.text(
+            0.5,
+            0.5,
+            message,
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+            color=tokens.TEXT_SECONDARY,
+            fontsize=11,
+            wrap=True,
+        )
+        self._lower_ax = None
+        self._hover_vline = None
+        self._hover_text = None
+        self._segment_patches = []
+        self._peak_artists = []
+        self._fig.canvas.draw()
+
+    # Edit Lines flow
 
     def _enter_annotation(self) -> None:
-        # Switching to the annotator page hides the chart figure entirely.
-        # Cancel any in-flight chart render bookkeeping so a stale rearm
-        # cannot fire while page-1 is active.
+        # The chart is hidden on the annotator page, so drop any pending repaint.
         self._render_timer.stop()
         prev_state = self._render_state
         self._render_state = "idle"
         self._pending_render_dirty = False
         self._render_dirty_rearm_count = 0
-        self._render_state_log.append(
-            (time.monotonic(), prev_state, "idle", "enter_annotation")
-        )
+        self._render_state_log.append((time.monotonic(), prev_state, "idle", "enter_annotation"))
         self._annotating_per_frame = True
         self._mode_stack.setCurrentIndex(1)
         self._btn_edit.setVisible(False)
@@ -822,7 +1019,10 @@ class ProfileSceneView(QWidget):
 
     def _show_annotator_frame(self, pos: int) -> None:
         frame_idx = self._frame_idx_at(pos)
-        self._annotator.set_image(self._eta_frames.get(frame_idx) if frame_idx is not None else None)
+        eta = self._ensure_frame_loaded(frame_idx)
+        if eta is None:
+            self._request_frame_load(pos, frame_idx)
+        self._annotator.set_image(eta, self._missing_frame_message(frame_idx))
         if self._annotating_per_frame:
             line = self._get_line_for_pos(pos)
             self._annotator.set_committed_line(line)
@@ -834,6 +1034,7 @@ class ProfileSceneView(QWidget):
             self._annotator.set_committed_line(ann_line)
 
     def _finish_annotation(self) -> None:
+        """Save the drawn line, then go to the next frame without one or the chart."""
         pos = self._current_frame_pos
         frame_idx = self._frame_idx_at(pos)
         saved = False
@@ -841,22 +1042,18 @@ class ProfileSceneView(QWidget):
             line = self._annotator.current_line_rowcol()
             if line is not None:
                 from openfcd.io.scene import ProfileLine
+
                 if self._spec.profile_lines is None:
                     self._spec = self._spec.model_copy(update={"profile_lines": {}})
                 updated_lines = dict(self._spec.profile_lines or {})
                 updated_lines[frame_idx] = ProfileLine(p0=line[0], p1=line[1])
                 self._spec = self._spec.model_copy(update={"profile_lines": updated_lines})
                 self.scene_changed.emit(self._spec)
-                # Also push to annotation.profile_line so wave_stats picks it up
+                # Also store it in annotation.profile_line for wave statistics.
                 from openfcd.io.annotation import ProfileLineData
+
                 new_pl = ProfileLineData(start=line[0], end=line[1])
-                self.profile_line_changed.emit(new_pl)
-                # Route through SessionController so the canonical
-                # in-memory annotation survives scene re-entry. Falls back
-                # to a local model_copy for test/CLI paths without a
-                # SessionController. The legacy ``parent.set_profile_line``
-                # branch was dead — ``self.parent()`` is the QStackedWidget,
-                # which has no such method.
+                # Commit to the session so the line survives scene re-entry.
                 self._commit_profile_line(new_pl)
                 saved = True
         if not saved:
@@ -874,6 +1071,7 @@ class ProfileSceneView(QWidget):
         self._request_render(self._current_frame_pos)
 
     def apply_viz(self, params: dict) -> None:
+        """Replace the scene's visualization parameters and return to the chart."""
         if self._spec is not None:
             self._spec = self._spec.model_copy(update={"viz_params": dict(params)})
         self._annotating_per_frame = False
@@ -888,19 +1086,26 @@ class ProfileSceneView(QWidget):
     def set_preferred_frame_pos(self, pos: int | None) -> None:
         self._preferred_frame_pos = pos
 
-    # ── Segment-collect interaction ───────────────────────────────────
+    # Segment-collect interaction
 
     def _on_collect_toggled(self, checked: bool) -> None:
+        self._pending_first_x = None
         if checked:
-            self._pending_first_x = None
-            self._status_lbl.setText("点击 1D 子图选第一个端点")
-            self._status_lbl.setVisible(True)
+            self._show_status("Click the start of the segment on the profile")
         else:
-            self._pending_first_x = None
             self._status_lbl.setVisible(False)
 
+    def _leave_collect_mode(self) -> None:
+        """Both ends of a segment belong to one frame, so changing frame cancels it."""
+        self._btn_collect.setChecked(False)
+        self._status_lbl.setVisible(False)
+
+    def _show_status(self, text: str) -> None:
+        self._status_lbl.setText(text)
+        self._status_lbl.setVisible(True)
+
     def _on_mpl_motion(self, event) -> None:
-        """Hover cursor: vline + (x, η) text on the 1D subplot only."""
+        """Show a cursor line and the cursor position (mm) on the profile axis."""
         if self._fig is None:
             return
         if self._lower_ax is None or event.inaxes is not self._lower_ax:
@@ -935,9 +1140,12 @@ class ProfileSceneView(QWidget):
         if self._hover_text is None:
             try:
                 self._hover_text = self._lower_ax.text(
-                    0.02, 0.95, label,
+                    0.02,
+                    0.95,
+                    label,
                     transform=self._lower_ax.transAxes,
-                    ha="left", va="top",
+                    ha="left",
+                    va="top",
                     fontsize=8,
                     color="0.2",
                     bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="0.6", alpha=0.85),
@@ -954,7 +1162,7 @@ class ProfileSceneView(QWidget):
         self._fig.canvas.draw_idle()
 
     def _on_mpl_click(self, event) -> None:
-        """Two-click segment-collect flow on the 1D subplot."""
+        """Create a segment from two clicks on the profile axis."""
         if not self._btn_collect.isChecked():
             return
         if self._lower_ax is None or event.inaxes is not self._lower_ax:
@@ -963,46 +1171,32 @@ class ProfileSceneView(QWidget):
             return
         if self._pending_first_x is None:
             self._pending_first_x = float(event.xdata)
-            self._status_lbl.setText(
-                f"已选第一点 x={self._pending_first_x:.2f} mm；再点一次确定第二端点"
-            )
+            self._show_status(f"Start at x = {self._pending_first_x:.2f} mm. Click the end.")
             return
         x2 = float(event.xdata)
         x1 = float(self._pending_first_x)
-        self._pending_first_x = None
+        self._btn_collect.setChecked(False)
         s_lo, s_hi = (x1, x2) if x1 < x2 else (x2, x1)
         if s_hi - s_lo < 1e-3:
-            self._status_lbl.setText("段太短，已忽略")
-            self._btn_collect.setChecked(False)
+            self._show_status("The two points coincide. No segment was added.")
             return
-        # Emit new-segment signal; let the parent controller append to annotation
         from openfcd.io.annotation import WaveSegment
-        new_seg = WaveSegment(s_lo_mm=s_lo, s_hi_mm=s_hi)
-        self.wave_segment_added.emit(new_seg)
-        # Local-cache update so the table refresh has the new segment immediately
-        self._append_segment_local(new_seg)
-        self._btn_collect.setChecked(False)
-        self._status_lbl.setText(
-            f"已采集 [{s_lo:.2f}, {s_hi:.2f}] mm"
-        )
+
+        self._append_segment_local(WaveSegment(s_lo_mm=s_lo, s_hi_mm=s_hi))
+        self._show_status(f"Added segment {s_lo:.2f} to {s_hi:.2f} mm")
 
     def _current_frame_key(self) -> str | None:
-        """Return ``str(frame_idx)`` for the active slider position, or None."""
+        """Return ``str(frame_idx)`` for the slider position, or None."""
         frame_idx = self._frame_idx_at(self._current_frame_pos)
         if frame_idx is None:
             return None
         return str(frame_idx)
 
     def _sync_table_current_frame(self) -> None:
-        """Push the active frame_idx to the table panel."""
+        """Show the current frame's segments in the table."""
         frame_idx = self._frame_idx_at(self._current_frame_pos)
-        if hasattr(self._table_panel, "set_current_frame"):
-            self._table_panel.set_current_frame(frame_idx)
-        # Refresh "copy previous frame" button enabled state.
-        if hasattr(self._table_panel, "set_previous_frame_has_segments"):
-            self._table_panel.set_previous_frame_has_segments(
-                self._previous_frame_has_segments()
-            )
+        self._table_panel.set_current_frame(frame_idx)
+        self._table_panel.set_previous_frame_has_segments(self._previous_frame_has_segments())
 
     def _previous_frame_has_segments(self) -> bool:
         if self._spec is None or self._annotation is None:
@@ -1019,16 +1213,10 @@ class ProfileSceneView(QWidget):
         return bool(ws.segments_for_frame(prev_idx))
 
     def _commit_wave_stats(self, new_cfg) -> None:
-        """Route a WaveStatsConfig update through SessionController when
-        available — its in-place ``_store.annotation.wave_stats = config``
-        keeps the canonical shared AnnotationSchema in sync across the app
-        (table, other scenes, eventual flush to disk). Fallback path keeps
-        a local model_copy for tests and CLI replay callers that don't
-        wire a SessionController.
+        """Store a new wave-statistics configuration in the annotation.
 
-        Always re-binds ``self._annotation`` to the canonical live
-        annotation so that subsequent scene re-entries borrowing
-        ``self._session.annotation`` observe the mutation.
+        With a session controller the shared annotation is updated and
+        re-bound; without one only the scene's local copy changes.
         """
         if self._session is not None:
             self._session.update_wave_stats_config(new_cfg)
@@ -1037,9 +1225,7 @@ class ProfileSceneView(QWidget):
             self._annotation = self._annotation.model_copy(update={"wave_stats": new_cfg})
 
     def _commit_profile_line(self, new_pl) -> None:
-        """Route a ProfileLineData update through SessionController. See
-        ``_commit_wave_stats`` for the rationale.
-        """
+        """Store a new profile line, as ``_commit_wave_stats`` does for statistics."""
         if self._session is not None:
             self._session.set_profile_line(new_pl)
             self._annotation = self._session.annotation
@@ -1047,19 +1233,18 @@ class ProfileSceneView(QWidget):
             self._annotation = self._annotation.model_copy(update={"profile_line": new_pl})
 
     def _append_segment_local(self, new_seg) -> None:
-        """Append ``new_seg`` to the CURRENT frame's segment list."""
+        """Append ``new_seg`` to the current frame's segments and refresh."""
         if self._annotation is None:
             return
         frame_key = self._current_frame_key()
         if frame_key is None:
             return
         from openfcd.io.annotation import WaveStatsConfig
+
         old_cfg = self._annotation.wave_stats
         existing = list(old_cfg.segments_for_frame(frame_key)) if old_cfg else []
-        # Auto-assign next color from cycle if caller passed the default.
-        # Pick the first cycle entry not currently in use among existing
-        # segments — using len(existing) as the index regressed after a
-        # deletion and collided with the surviving segment's color.
+        # A segment with the default colour gets the first unused cycle colour;
+        # indexing by count would collide with survivors after a deletion.
         if new_seg.color == "#1f77b4":
             used = {s.color for s in existing}
             chosen = next(
@@ -1074,10 +1259,8 @@ class ProfileSceneView(QWidget):
             new_by_frame[frame_key] = existing + [new_seg]
             new_cfg = old_cfg.model_copy(update={"segments_by_frame": new_by_frame})
         self._commit_wave_stats(new_cfg)
-        self.wave_stats_config_changed.emit(new_cfg)
         self._table_panel.set_annotation(self._annotation)
         self._sync_table_current_frame()
-        # _recompute_live_stats handles overlay refresh + canvas redraw.
         self._recompute_live_stats()
 
     def _on_copy_previous_frame_segments(self) -> None:
@@ -1097,116 +1280,68 @@ class ProfileSceneView(QWidget):
         prev_segs = old_cfg.segments_for_frame(prev_idx)
         if not prev_segs:
             return
-        # Re-instantiate frozen WaveSegment objects to keep frames decoupled.
+        # Copy the segments so the frames do not share objects.
         new_segs = [seg.model_copy() for seg in prev_segs]
         new_by_frame = dict(old_cfg.segments_by_frame)
         new_by_frame[str(cur_idx)] = new_segs
         new_cfg = old_cfg.model_copy(update={"segments_by_frame": new_by_frame})
         self._commit_wave_stats(new_cfg)
-        self.wave_stats_config_changed.emit(new_cfg)
         self._table_panel.set_annotation(self._annotation)
         self._sync_table_current_frame()
         self._recompute_live_stats()
 
-    # ── Live wave-stats computation ───────────────────────────────────
+    # Live wave-stats computation
 
-    def _resolve_px_per_mm(self) -> float | None:
-        """Resolve px_per_mm for the active frame, falling back to spec viz."""
-        frame_idx = self._frame_idx_at(self._current_frame_pos)
-        cal = self._frame_calibrations.get(frame_idx) if frame_idx is not None else None
-        if cal is not None:
-            px = getattr(cal, "pixel_per_mm", None)
-            if px is not None and float(px) > 0:
-                return float(px)
-        params = self._spec.viz_params if self._spec is not None else None
-        if isinstance(params, dict):
-            val = params.get("px_per_mm")
-            try:
-                if val is not None and float(val) > 0:
-                    return float(val)
-            except (TypeError, ValueError):
-                pass
-        return None
+    def _recompute_live_stats(self) -> None:
+        """Recompute wave statistics and refresh the table and profile overlay.
 
-    def _resolve_body_polygon_rc(self):
-        """Return a (N, 2) body polygon array in (row, col) or None."""
-        frame_idx = self._frame_idx_at(self._current_frame_pos)
-        frame_name = self._frame_names.get(frame_idx) if frame_idx is not None else None
-        ann = self._annotation
-        if ann is None:
-            return None
-        if frame_name and frame_name in getattr(ann, "frame_polygons", {}):
-            polys = ann.frame_polygons[frame_name]
-            if polys:
-                return polys[0].as_rc_array()
-        if ann.polygons:
-            return ann.polygons[0].as_rc_array()
-        return None
-
-    def _compute_live_stats(self):
-        """Run compute_frame_wave_stats for the current frame + visible segments.
-
-        Returns the FrameWaveStats result, or ``None`` if any required input is
-        missing or the underlying compute fails.
+        Call after any change to the segments, their visibility or the frame.
         """
+        from openfcd.core.profile_live_stats import (
+            compute_live_stats,
+            resolve_px_per_mm,
+        )
+
         ann = self._annotation
-        # Profile line may live in annotation.profile_line (newly drawn) or in
-        # spec.profile_lines per-frame dict (loaded from an existing project).
-        # __show_chart sources from _get_line_for_pos; mirror that here so the
-        # two pipelines see the same line.
+        frame_idx = self._frame_idx_at(self._current_frame_pos)
+        eta = self._ensure_frame_loaded(frame_idx)
+        # The frame's own line, else the annotation-wide line.
         pl_endpoints = self._get_line_for_pos(self._current_frame_pos)
         if pl_endpoints is None and ann is not None and ann.profile_line is not None:
             pl_endpoints = (tuple(ann.profile_line.start), tuple(ann.profile_line.end))
-        if ann is None or ann.wave_stats is None or pl_endpoints is None:
-            return None
-        frame_idx = self._frame_idx_at(self._current_frame_pos)
-        if frame_idx is None:
-            return None
-        segs = ann.wave_stats.segments_for_frame(frame_idx)
-        if not segs:
-            return None
-        eta = self._eta_frames.get(frame_idx) if frame_idx is not None else None
-        if eta is None:
-            return None
-        try:
-            from openfcd.core.wave_stats import compute_frame_wave_stats
-            return compute_frame_wave_stats(
-                eta=np.asarray(eta, dtype=np.float64),
-                profile_line=pl_endpoints,
-                body_polygon_rc=self._resolve_body_polygon_rc(),
-                px_per_mm=float(self._resolve_px_per_mm() or 1.0),
-                segments=[(float(s.s_lo_mm), float(s.s_hi_mm)) for s in segs],
-                prominence_k=float(ann.wave_stats.peak_prominence_k),
-            )
-        except Exception:
-            return None
 
-    def _recompute_live_stats(self) -> None:
-        """Recompute live stats and synchronise table + 1D-subplot overlay.
+        segments: list[tuple[float, float]] = []
+        prominence_k = 0.0
+        if ann is not None and ann.wave_stats is not None and frame_idx is not None:
+            segments = [
+                (float(s.s_lo_mm), float(s.s_hi_mm))
+                for s in ann.wave_stats.segments_for_frame(frame_idx)
+            ]
+            prominence_k = float(ann.wave_stats.peak_prominence_k)
 
-        Single entry point for any mutation that affects wave-stats output
-        (segment add/edit/delete, visibility toggle, frame switch). Always
-        refreshes the peak/trough overlay so it cannot drift out of sync with
-        the cached ``self._live_frame_stats``.
-        """
-        stats = self._compute_live_stats()
+        cal = self._frame_calibrations.get(frame_idx) if frame_idx is not None else None
+        viz_params = self._spec.viz_params if self._spec is not None else None
+        stats = compute_live_stats(
+            eta=eta,
+            profile_line=pl_endpoints,
+            segments=segments,
+            prominence_k=prominence_k,
+            px_per_mm=resolve_px_per_mm(cal, viz_params) or 1.0,
+        )
         self._live_frame_stats = stats
-        if hasattr(self._table_panel, "set_live_stats"):
-            self._table_panel.set_live_stats(stats)
-        self.live_stats_changed.emit(stats)
+        self._table_panel.set_live_stats(stats)
         self._overlay_segments(self._active_segment_idx)
         if self._fig is not None:
             self._fig.canvas.draw_idle()
 
-    # ── Segment overlay on 1D subplot ─────────────────────────────────
+    # Segment overlay on 1D subplot
 
     def _overlay_segments(self, active_idx: int | None) -> None:
-        """Draw semi-transparent rectangle overlays on the 1D η(x) subplot.
+        """Redraw segment spans, peaks and troughs on the profile axis.
 
-        ``active_idx`` is rendered at higher alpha than the others.  Overlays
-        are pure UI: ``export_profile_composite`` clears them before saving.
+        The span of segment ``active_idx`` is emphasised; ``None`` emphasises
+        none.
         """
-        # Remove existing overlays
         for patch in self._segment_patches:
             try:
                 patch.remove()
@@ -1220,7 +1355,8 @@ class ProfileSceneView(QWidget):
                 pass
         self._peak_artists = []
 
-        if self._lower_ax is None:
+        # The axis is switched off when it holds a message instead of a profile.
+        if self._lower_ax is None or not self._lower_ax.axison:
             return
         if self._annotation is None or self._annotation.wave_stats is None:
             return
@@ -1238,8 +1374,10 @@ class ProfileSceneView(QWidget):
             alpha = 0.35 if idx == active_idx else 0.15
             try:
                 patch = self._lower_ax.axvspan(
-                    seg.s_lo_mm, seg.s_hi_mm,
-                    facecolor=seg.color, alpha=alpha,
+                    seg.s_lo_mm,
+                    seg.s_hi_mm,
+                    facecolor=seg.color,
+                    alpha=alpha,
                     edgecolor=seg.color if idx == active_idx else "none",
                     linewidth=1.2 if idx == active_idx else 0.0,
                     zorder=5,
@@ -1248,7 +1386,7 @@ class ProfileSceneView(QWidget):
             except Exception:
                 pass
 
-        # Overlay peaks (circles) and troughs (triangles) from the live stats
+        # Peaks (circles) and troughs (triangles) from the live statistics.
         stats = self._live_frame_stats
         if stats is not None:
             for seg_stats in stats.segments:
@@ -1259,18 +1397,28 @@ class ProfileSceneView(QWidget):
                 try:
                     if seg_stats.peaks_s_mm.size:
                         a = self._lower_ax.scatter(
-                            seg_stats.peaks_s_mm, seg_stats.peaks_eta,
-                            s=36, marker="o",
-                            facecolors=color, edgecolors="black",
-                            linewidths=0.6, alpha=0.85, zorder=8,
+                            seg_stats.peaks_s_mm,
+                            seg_stats.peaks_eta,
+                            s=36,
+                            marker="o",
+                            facecolors=color,
+                            edgecolors="black",
+                            linewidths=0.6,
+                            alpha=0.85,
+                            zorder=8,
                         )
                         self._peak_artists.append(a)
                     if seg_stats.troughs_s_mm.size:
                         b = self._lower_ax.scatter(
-                            seg_stats.troughs_s_mm, seg_stats.troughs_eta,
-                            s=36, marker="v",
-                            facecolors=color, edgecolors="black",
-                            linewidths=0.6, alpha=0.85, zorder=8,
+                            seg_stats.troughs_s_mm,
+                            seg_stats.troughs_eta,
+                            s=36,
+                            marker="v",
+                            facecolors=color,
+                            edgecolors="black",
+                            linewidths=0.6,
+                            alpha=0.85,
+                            zorder=8,
                         )
                         self._peak_artists.append(b)
                 except Exception:
@@ -1282,7 +1430,7 @@ class ProfileSceneView(QWidget):
         except Exception:
             pass
 
-    # ── Table-event handlers ──────────────────────────────────────────
+    # Table-event handlers
 
     def _on_table_row_clicked(self, idx: int) -> None:
         self._active_segment_idx = idx
@@ -1305,8 +1453,6 @@ class ProfileSceneView(QWidget):
         new_by_frame[frame_key] = cur_segs
         new_cfg = old_cfg.model_copy(update={"segments_by_frame": new_by_frame})
         self._commit_wave_stats(new_cfg)
-        self.wave_segment_edited.emit(idx, new_seg)
-        self.wave_stats_config_changed.emit(new_cfg)
         self._table_panel.set_annotation(self._annotation)
         self._sync_table_current_frame()
         self._recompute_live_stats()
@@ -1326,8 +1472,6 @@ class ProfileSceneView(QWidget):
         new_by_frame[frame_key] = cur_segs
         new_cfg = old_cfg.model_copy(update={"segments_by_frame": new_by_frame})
         self._commit_wave_stats(new_cfg)
-        self.wave_segment_deleted.emit(idx)
-        self.wave_stats_config_changed.emit(new_cfg)
         if self._active_segment_idx is not None and self._active_segment_idx >= len(cur_segs):
             self._active_segment_idx = None
         self._table_panel.set_annotation(self._annotation)
@@ -1335,41 +1479,30 @@ class ProfileSceneView(QWidget):
         self._recompute_live_stats()
 
     def _on_table_visibility_toggled(self, idx: int, visible: bool) -> None:
-        # Data mutation arrives separately via wave_stats_table's dual emit
-        # (visibilityToggled + segmentEdited → _on_table_segment_edited). Here
-        # we just rerun the live recompute so peaks/troughs of the (now-hidden
-        # or now-visible) segment are added/removed from the 1D subplot.
+        # The table also emits segmentEdited, which stores the change; this only
+        # refreshes the overlay.
         self._recompute_live_stats()
 
-    # ── Misc public API ───────────────────────────────────────────────
-
-    def refresh(self) -> None:
-        if self._mode_stack.currentIndex() == 0:
-            self._request_render(self._current_frame_pos)
-        self._table_panel.set_h5_path(self._h5_path(), batch="default")
-        self._table_panel.set_annotation(self._annotation)
-        self._sync_table_current_frame()
-
-    def _h5_path(self) -> Path | None:
-        if self._project_path is None or self._spec is None:
-            return None
-        run_id = (
-            getattr(self._spec, "run_id", None)
-            or self._latest_run_id(self._project_path)
-        )
-        if run_id is None:
-            return None
-        return self._project_path / "runs" / run_id / "results.h5"
-
     def export_context(self) -> dict:
+        """Return the current frame's live state for the figure export, ready for JSON."""
         frame_idx = self._frame_idx_at(self._current_frame_pos)
+        # Never load a missing frame here: the export subprocess reads frame
+        # metadata and calibration from results.h5. Only live annotation state
+        # and already cached metadata are passed on.
         frame_name = self._frame_names.get(frame_idx) if frame_idx is not None else None
-        from openfcd.core.profile_composite import resolve_body_polygon
+        from openfcd.core.profile import resolve_body_polygon
+
         body_polygon, body_source = resolve_body_polygon(self._annotation, frame_name)
+        calibration = self._frame_calibrations.get(frame_idx)
         return {
             "frame_idx": frame_idx,
             "frame_name": frame_name,
-            "spatial_calibration": self._frame_calibrations.get(frame_idx),
+            "spatial_calibration": None
+            if calibration is None
+            else {
+                "pixel_per_mm": float(calibration.pixel_per_mm),
+                "spatial_calibration_source": calibration.source,
+            },
             "profile_line": self._get_line_for_pos(self._current_frame_pos),
             "run_id": getattr(self._spec, "run_id", None),
             "body_polygon_rc": body_polygon,
@@ -1377,27 +1510,6 @@ class ProfileSceneView(QWidget):
             "layout_mode": "export",
         }
 
-    def export_profile_composite(self, path: Path | str, dpi: int = 150) -> None:
-        """Export the composite figure without segment overlays."""
-        if self._fig is None:
-            return
-        # Clear overlays + hover artifacts
-        prior_active = self._active_segment_idx
-        self._overlay_segments(None)
-        if self._hover_vline is not None:
-            try:
-                self._hover_vline.set_visible(False)
-            except Exception:
-                pass
-        if self._hover_text is not None:
-            try:
-                self._hover_text.set_visible(False)
-            except Exception:
-                pass
-        try:
-            self._fig.canvas.draw()
-            self._fig.savefig(str(path), dpi=int(dpi))
-        finally:
-            self._overlay_segments(prior_active)
-            if self._fig is not None:
-                self._fig.canvas.draw_idle()
+    def closeEvent(self, event) -> None:
+        self._retire_frame_worker()
+        super().closeEvent(event)

@@ -1,4 +1,4 @@
-"""T0 scaffold smoke tests — verify package is importable and version is correct."""
+"""Smoke tests: the package is importable and its version is correct."""
 
 import tomllib
 from pathlib import Path
@@ -11,6 +11,7 @@ def _pyproject_version() -> str:
 
 def test_version():
     import openfcd
+
     assert openfcd.__version__ == _pyproject_version()
 
 
@@ -25,4 +26,5 @@ def test_geometry_importable():
 def test_cli_importable():
     import openfcd.cli  # noqa: F401
     from openfcd.cli import app
+
     assert app is not None

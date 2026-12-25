@@ -1,11 +1,11 @@
 """Regression: Profile composite and Run-monitor EtaMap must use identical
 (vmin, vmax) and pixel data for the same η frame.
 
-Regresses a Phase 4 bug where ``profile_composite._auto_limits`` computed the
-98th percentile on the cropped line-aligned ``window.eta`` while ``EtaMap``
-computed it on the whole per-frame η, producing visibly different color
-saturation between Profile preview and the per-frame Run-monitor view.
+Computing the 98th percentile on the cropped, line-aligned window in one view
+and on the whole per-frame η in the other gives visibly different color
+saturation.
 """
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -15,15 +15,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.backends.backend_agg as _backend_agg
 import matplotlib.figure as _mpl_figure
-
 import numpy as np
 import pytest
 
-from openfcd.core.profile_composite import (
+from openfcd.core.eta_view import compute_eta_color_range, crop_to_valid
+from openfcd.core.profile import (
     build_profile_composite_context,
     render_profile_composite_context,
 )
-from openfcd.gui.renderers._eta_view import compute_eta_color_range, crop_to_valid
 
 
 def _synthetic_eta(seed: int, shape: tuple[int, int] = (96, 128)) -> np.ndarray:
@@ -50,12 +49,12 @@ def test_profile_and_etamap_share_color_range(frame_seed: int) -> None:
     """
     eta = _synthetic_eta(frame_seed)
 
-    # --- EtaMap path: full frame → crop_to_valid → compute_eta_color_range
+    # EtaMap path: full frame → crop_to_valid → compute_eta_color_range
     viz = SimpleNamespace(eta_vmin_mm=None, eta_vmax_mm=None, cmap="RdBu_r")
     map_eta = crop_to_valid(eta)
     map_vmin, map_vmax = compute_eta_color_range(map_eta, viz, cmap="RdBu_r")
 
-    # --- Profile path: build context with default viz_params, render, then
+    # Profile path: build context with default viz_params, render, then
     # introspect the imshow created on the heatmap axis.
     profile_line = ((20.0, 30.0), (60.0, 100.0))  # diagonal line in row,col
     context = build_profile_composite_context(
@@ -75,7 +74,7 @@ def test_profile_and_etamap_share_color_range(frame_seed: int) -> None:
     im = heatmap_axes[0].get_images()[0]
     profile_vmin, profile_vmax = im.get_clim()
 
-    # AC-B2 invariant: byte-equal float ranges
+    # The color ranges must be exactly equal
     assert profile_vmin == pytest.approx(map_vmin, abs=0.0, rel=0.0), (
         f"vmin diverged: profile={profile_vmin} map={map_vmin}"
     )

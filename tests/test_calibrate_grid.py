@@ -38,4 +38,3 @@ def test_calibrate_grid_cli_points_mode(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "pixel_per_mm: 10.000000" in result.stdout
     assert "eta_scale_if_replace_compare_with_measured: 9.634816" in result.stdout
-

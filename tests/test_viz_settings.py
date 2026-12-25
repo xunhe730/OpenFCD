@@ -1,7 +1,9 @@
 import os
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+
 pytest.importorskip("PyQt6")
 from PyQt6.QtWidgets import QApplication
 
@@ -14,6 +16,7 @@ def qapp():
 @pytest.fixture(scope="module")
 def panel(qapp):
     from openfcd.gui.panels.properties import VizSettingsPanel
+
     w = VizSettingsPanel()
     yield w
     w.close()
@@ -218,7 +221,7 @@ def test_persist_scene_reselects_current_scene(qapp, tmp_path):
     w._session = SessionController()
     w._sim_tree = _Tree()
     w._properties = _Props()
-    project_dir = w._session.new_project("persist", tmp_path)
+    w._session.new_project("persist", tmp_path)
     spec = SceneSpec(id="s1", name="scene", type=SceneType.PROFILE, frame_indices=[0])
     w._session.add_scene(spec)
     w._session.save()

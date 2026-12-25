@@ -4,20 +4,17 @@ Tests:
 (a) Only _request_render / _do_render / __show_chart / _ProfileSceneView__show_chart
     may call __show_chart variants.  All other function bodies are forbidden from
     referencing those symbols.
-(b) _recompute_live_stats (and other whitelist overlay methods) must NOT call
-    fig.clear / clf / add_axes / add_subplot, and must NOT construct new Artists
+(b) _recompute_live_stats (the whitelisted overlay method) must not call
+    fig.clear / clf / add_axes / add_subplot, and must not construct new Artists
     (Line2D, Polygon, PathPatch, scatter, plot, imshow, pcolormesh).
-    Only set_data / set_xy / set_offsets / set_array are allowed as mutations.
 """
+
 from __future__ import annotations
 
 import ast
-import os
 from pathlib import Path
 
-SCENE_FILE = (
-    Path(__file__).parent.parent / "openfcd" / "gui" / "scenes" / "profile_scene.py"
-)
+SCENE_FILE = Path(__file__).parent.parent / "openfcd" / "gui" / "scenes" / "profile_scene.py"
 
 # Functions allowed to call __show_chart (in any form)
 SHOW_CHART_CALLERS = frozenset(
@@ -26,7 +23,7 @@ SHOW_CHART_CALLERS = frozenset(
         "_do_render",
         "__show_chart",
         "_ProfileSceneView__show_chart",
-        "_request_render_safe",  # future-proof
+        "_request_render_safe",
     }
 )
 
@@ -47,12 +44,9 @@ AXES_STRUCTURE_BLACKLIST = frozenset({"clear", "clf", "add_axes", "add_subplot"}
 ARTIST_CONSTRUCTOR_BLACKLIST = frozenset(
     {"Line2D", "Polygon", "PathPatch", "scatter", "plot", "imshow", "pcolormesh"}
 )
-ALLOWED_MUTATION_METHODS = frozenset(
-    {"set_data", "set_xy", "set_offsets", "set_array", "axvspan", "axvline"}
-)
 
 
-# ─── Helpers ────────────────────────────────────────────────────────────────
+# Helpers
 
 
 def _load_tree() -> ast.Module:
@@ -86,7 +80,7 @@ def _calls_in_func(func_node: ast.FunctionDef):
             yield node
 
 
-# ─── Test (a): show_chart call-site enforcement ──────────────────────────────
+# Test (a): show_chart call-site enforcement
 
 
 def test_show_chart_only_called_from_allowed_callers():
@@ -126,14 +120,13 @@ def test_show_chart_only_called_from_allowed_callers():
     )
 
 
-# ─── Test (b): overlay whitelist — no Artist construction inside _recompute_live_stats
+# Test (b): overlay whitelist — no Artist construction inside _recompute_live_stats
 
 
 def test_overlay_methods_do_not_construct_new_artists():
     """_recompute_live_stats must not call fig.clear/add_axes/add_subplot
     or construct new Artists (Line2D, Polygon, PathPatch, scatter, plot,
-    imshow, pcolormesh). Only set_data/set_xy/set_offsets/set_array/
-    axvspan/axvline are permitted mutations.
+    imshow, pcolormesh).
     """
     tree = _load_tree()
     violations = []

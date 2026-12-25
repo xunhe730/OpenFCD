@@ -1,4 +1,4 @@
-"""Tests for openfcd/core/wave_stats.py — compute_frame_wave_stats (v2)."""
+"""Tests for openfcd/core/wave_stats.py — compute_frame_wave_stats."""
 
 from __future__ import annotations
 
@@ -13,8 +13,7 @@ from openfcd.core.wave_stats import (
     compute_frame_wave_stats,
 )
 
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# Helpers
 
 
 def _make_sine_eta(
@@ -31,11 +30,13 @@ def _make_sine_eta(
     return np.tile(eta_row, (H, 1))
 
 
-def _horizontal_profile(W: int, row: float = 50.0) -> tuple[tuple[float, float], tuple[float, float]]:
+def _horizontal_profile(
+    W: int, row: float = 50.0
+) -> tuple[tuple[float, float], tuple[float, float]]:
     return (row, 0.0), (row, float(W - 1))
 
 
-# ── Test 1: pure sine ────────────────────────────────────────────────────────
+# Test 1: pure sine
 
 
 def test_pure_sine_wavelength():
@@ -51,7 +52,6 @@ def test_pure_sine_wavelength():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=50.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-half, 0.0), (0.0, half)],
         prominence_k=0.15,
@@ -67,7 +67,7 @@ def test_pure_sine_wavelength():
         assert np.isfinite(seg.wavenumber_per_mm)
 
 
-# ── Test 2: damped sine ──────────────────────────────────────────────────────
+# Test 2: damped sine
 
 
 def test_damped_sine_wavelength_and_heights():
@@ -88,7 +88,6 @@ def test_damped_sine_wavelength_and_heights():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=50.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-half, 0.0), (0.0, half)],
         prominence_k=0.10,
@@ -106,7 +105,7 @@ def test_damped_sine_wavelength_and_heights():
         assert rel_err < 0.10
 
 
-# ── Test 3: noisy signal & prominence ────────────────────────────────────────
+# Test 3: noisy signal & prominence
 
 
 def test_noise_prominence_filtering():
@@ -128,14 +127,18 @@ def test_noise_prominence_filtering():
     segs = [(-half, 0.0), (0.0, half)]
 
     strict = compute_frame_wave_stats(
-        eta=eta, profile_line=_horizontal_profile(W, 50.0),
-        body_polygon_rc=None, px_per_mm=px_per_mm,
-        segments=segs, prominence_k=0.3,
+        eta=eta,
+        profile_line=_horizontal_profile(W, 50.0),
+        px_per_mm=px_per_mm,
+        segments=segs,
+        prominence_k=0.3,
     )
     loose = compute_frame_wave_stats(
-        eta=eta, profile_line=_horizontal_profile(W, 50.0),
-        body_polygon_rc=None, px_per_mm=px_per_mm,
-        segments=segs, prominence_k=0.01,
+        eta=eta,
+        profile_line=_horizontal_profile(W, 50.0),
+        px_per_mm=px_per_mm,
+        segments=segs,
+        prominence_k=0.01,
     )
     strict_n = sum(s.n_peaks for s in strict.segments)
     loose_n = sum(s.n_peaks for s in loose.segments)
@@ -148,7 +151,7 @@ def test_noise_prominence_filtering():
             assert len(seg.troughs_s_mm) == seg.n_troughs
 
 
-# ── Test 4: short window → NaN wavelength ────────────────────────────────────
+# Test 4: short window → NaN wavelength
 
 
 def test_short_window_nan_wavelength():
@@ -161,8 +164,9 @@ def test_short_window_nan_wavelength():
     half = L_mm / 2.0
     # Two short windows: 1.5 mm flush at the left line edge, 1.4 mm flush at the right.
     result = compute_frame_wave_stats(
-        eta=eta, profile_line=_horizontal_profile(W, 50.0),
-        body_polygon_rc=None, px_per_mm=px_per_mm,
+        eta=eta,
+        profile_line=_horizontal_profile(W, 50.0),
+        px_per_mm=px_per_mm,
         segments=[(-half, -half + 1.5), (half - 1.4, half)],
         prominence_k=0.3,
     )
@@ -174,25 +178,27 @@ def test_short_window_nan_wavelength():
             assert len(seg.peak_to_trough_heights) == 0
 
 
-# ── Test 5: empty segments → empty result ────────────────────────────────────
+# Test 5: empty segments → empty result
 
 
 def test_empty_segments_returns_empty():
     H, W = 100, 400
     eta = np.zeros((H, W))
     result = compute_frame_wave_stats(
-        eta=eta, profile_line=_horizontal_profile(W, 50.0),
-        body_polygon_rc=None, px_per_mm=10.0,
-        segments=[], prominence_k=0.3,
+        eta=eta,
+        profile_line=_horizontal_profile(W, 50.0),
+        px_per_mm=10.0,
+        segments=[],
+        prominence_k=0.3,
     )
     assert isinstance(result, FrameWaveStats)
     assert result.segments == []
 
 
-# ── Test 6: body_polygon_rc=None must not crash ──────────────────────────────
+# Test 6: one result per segment
 
 
-def test_none_polygon_no_crash():
+def test_one_result_per_segment():
     H, W = 100, 400
     px_per_mm = 10.0
     lambda_mm = 20.0
@@ -201,15 +207,16 @@ def test_none_polygon_no_crash():
 
     half = L_mm / 2.0
     result = compute_frame_wave_stats(
-        eta=eta, profile_line=_horizontal_profile(W, 50.0),
-        body_polygon_rc=None, px_per_mm=px_per_mm,
+        eta=eta,
+        profile_line=_horizontal_profile(W, 50.0),
+        px_per_mm=px_per_mm,
         segments=[(-half, 0.0), (0.0, half)],
         prominence_k=0.15,
     )
     assert len(result.segments) == 2
 
 
-# ── Test 7: N=3 segments ─────────────────────────────────────────────────────
+# Test 7: N=3 segments
 
 
 def test_three_segments():
@@ -222,8 +229,9 @@ def test_three_segments():
     half = L_mm / 2.0
     sixth = L_mm / 6.0
     result = compute_frame_wave_stats(
-        eta=eta, profile_line=_horizontal_profile(W, 50.0),
-        body_polygon_rc=None, px_per_mm=px_per_mm,
+        eta=eta,
+        profile_line=_horizontal_profile(W, 50.0),
+        px_per_mm=px_per_mm,
         segments=[
             (-half, -sixth),
             (-sixth, sixth),
@@ -236,16 +244,18 @@ def test_three_segments():
         assert seg.segment_idx == i
 
 
-# ── Test 8: degenerate profile_line ──────────────────────────────────────────
+# Test 8: degenerate profile_line
 
 
 def test_degenerate_profile_line():
     H, W = 100, 400
     eta = np.zeros((H, W))
     result = compute_frame_wave_stats(
-        eta=eta, profile_line=((50.0, 100.0), (50.0, 100.0)),
-        body_polygon_rc=None, px_per_mm=10.0,
-        segments=[(0.0, 10.0)], prominence_k=0.3,
+        eta=eta,
+        profile_line=((50.0, 100.0), (50.0, 100.0)),
+        px_per_mm=10.0,
+        segments=[(0.0, 10.0)],
+        prominence_k=0.3,
     )
     assert len(result.segments) == 1
     seg = result.segments[0]
@@ -253,7 +263,7 @@ def test_degenerate_profile_line():
     assert not np.isfinite(seg.wavelength_mm)
 
 
-# ── Helper unit tests ────────────────────────────────────────────────────────
+# Helper unit tests
 
 
 def test_estimate_lambda0_fft():
@@ -302,7 +312,6 @@ def test_S_gamma_pure_sine():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=50.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-L_mm / 2.0, L_mm / 2.0)],
         prominence_k=0.15,
@@ -317,7 +326,7 @@ def test_S_gamma_pure_sine():
 
 def test_S_g_pure_sine():
     """S_g = (1/4)·ρ·g·a²; SI requires a in metres, so a_m = a_mm·1e-3."""
-    from openfcd.core.wave_stats import WATER_DENSITY_KG_PER_M3, GRAVITY_M_PER_S2
+    from openfcd.core.wave_stats import GRAVITY_M_PER_S2, WATER_DENSITY_KG_PER_M3
 
     H, W = 100, 600
     px_per_mm = 10.0
@@ -329,7 +338,6 @@ def test_S_g_pure_sine():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=50.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-L_mm / 2.0, L_mm / 2.0)],
         prominence_k=0.15,
@@ -352,15 +360,12 @@ def test_S_cg_is_sum():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=50.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-L_mm / 2.0, L_mm / 2.0)],
         prominence_k=0.15,
     )
     seg = result.segments[0]
-    assert seg.S_cg_N_per_m == pytest.approx(
-        seg.S_gamma_N_per_m + seg.S_g_N_per_m, rel=1e-12
-    )
+    assert seg.S_cg_N_per_m == pytest.approx(seg.S_gamma_N_per_m + seg.S_g_N_per_m, rel=1e-12)
 
 
 def test_S_uses_rms_amplitude_not_max():
@@ -384,7 +389,6 @@ def test_S_uses_rms_amplitude_not_max():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=50.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-L_mm / 2.0, L_mm / 2.0)],
         prominence_k=0.15,
@@ -412,7 +416,6 @@ def test_S_components_empty_segment_nan():
     result = compute_frame_wave_stats(
         eta=eta,
         profile_line=_horizontal_profile(W, row=25.0),
-        body_polygon_rc=None,
         px_per_mm=px_per_mm,
         segments=[(-5.0, 5.0)],
         prominence_k=0.15,

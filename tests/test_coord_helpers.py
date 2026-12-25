@@ -3,29 +3,24 @@
 Tests cover:
   - widget_to_rowcol: valid pos inside rect, pos outside rect, boundary
   - rowcol_to_widget: basic mapping, single-pixel image
-  - round-trip widget→rowcol→widget and rowcol→widget→rowcol (tolerance 1e-6)
+  - round-trip rowcol→widget→rowcol, within the QPoint rounding error
 """
-from __future__ import annotations
 
-import math
+from __future__ import annotations
 
 import pytest
 from PyQt6.QtCore import QPoint, QRectF
 
 from openfcd.gui.scenes.profile_scene import rowcol_to_widget, widget_to_rowcol
 
-# ---------------------------------------------------------------------------
 # Shared geometry fixture
-# ---------------------------------------------------------------------------
 
 # A 200×300 (h×w) image drawn at rect (left=50, top=30, width=300, height=200)
 _SHAPE = (200, 300)  # (h, w)
 _RECT = QRectF(50.0, 30.0, 300.0, 200.0)
 
 
-# ---------------------------------------------------------------------------
 # widget_to_rowcol
-# ---------------------------------------------------------------------------
 
 
 class TestWidgetToRowcol:
@@ -83,9 +78,7 @@ class TestWidgetToRowcol:
         assert 0.0 <= col <= w - 1
 
 
-# ---------------------------------------------------------------------------
 # rowcol_to_widget
-# ---------------------------------------------------------------------------
 
 
 class TestRowcolToWidget:
@@ -109,13 +102,11 @@ class TestRowcolToWidget:
         assert qp.y() == int(round(_RECT.top()))
 
 
-# ---------------------------------------------------------------------------
-# Round-trip tests (tolerance 1e-6)
-# ---------------------------------------------------------------------------
+# Round-trip tests
 
 
 class TestRoundTrip:
-    """rowcol → widget → rowcol must recover within 1e-6 (float arithmetic)."""
+    """rowcol → widget → rowcol must recover the input."""
 
     @pytest.mark.parametrize(
         "point",
@@ -128,13 +119,11 @@ class TestRoundTrip:
         ],
     )
     def test_rowcol_widget_rowcol(self, point: tuple[float, float]) -> None:
-        """rowcol → widget → rowcol round-trips within 1e-6."""
+        """rowcol → widget → rowcol round-trips within half a widget pixel."""
         qp = rowcol_to_widget(point, _SHAPE, _RECT)
         recovered = widget_to_rowcol(qp, _SHAPE, _RECT)
-        # rowcol_to_widget rounds to integer pixels, so we allow up to half a
-        # pixel of drift (≈ max(w-1, h-1) fraction of pixel / pixel budget).
-        # The task requires 1e-6 for the float-only path; here we quantify the
-        # additional rounding introduced by QPoint(int(round(x))).
+        # rowcol_to_widget rounds to integer widget pixels, so allow up to half
+        # a pixel of drift.
         assert recovered is not None, f"round-trip for {point} returned None"
         row, col = recovered
         orig_row, orig_col = point
@@ -154,16 +143,12 @@ class TestRoundTrip:
         ],
     )
     def test_rowcol_widget_rowcol_float_exact(self, point: tuple[float, float]) -> None:
-        """Pure float path: widget_to_rowcol(rowcol_to_widget(p)) == p to 1e-6
-        when the point lands exactly on an integer pixel after mapping.
-        """
+        """The nearest integer widget pixel maps back to within half a pixel."""
         # Compute the exact widget pixel for this point
         h, w = _SHAPE
         row, col = point
         x_exact = _RECT.left() + (col / max(1, w - 1)) * _RECT.width()
         y_exact = _RECT.top() + (row / max(1, h - 1)) * _RECT.height()
-        # Use the floating-point position directly (bypass QPoint rounding)
-        # by calling widget_to_rowcol with the nearest integer point
         qp = QPoint(int(round(x_exact)), int(round(y_exact)))
         # Skip if rounded pos falls outside rect (edge effect)
         if not _RECT.contains(float(qp.x()), float(qp.y())):

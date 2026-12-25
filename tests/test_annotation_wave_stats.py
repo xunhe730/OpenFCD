@@ -1,6 +1,6 @@
-"""Tests for WaveSegment / WaveStatsConfig / ProfileLineData (v2).
+"""Tests for WaveSegment / WaveStatsConfig / ProfileLineData.
 
-v2 schema: arbitrary N wave segments (no fore/aft binary).
+Wave statistics take any number of segments.
 """
 
 from __future__ import annotations
@@ -17,8 +17,7 @@ from openfcd.io.annotation import (
     save,
 )
 
-
-# ── WaveSegment ─────────────────────────────────────────────────────────────
+# WaveSegment
 
 
 class TestWaveSegment:
@@ -31,9 +30,7 @@ class TestWaveSegment:
         assert s.visible is True
 
     def test_custom_label_color_visible(self):
-        s = WaveSegment(
-            s_lo_mm=0.0, s_hi_mm=10.0, label="A", color="#ff0000", visible=False
-        )
+        s = WaveSegment(s_lo_mm=0.0, s_hi_mm=10.0, label="A", color="#ff0000", visible=False)
         assert s.label == "A"
         assert s.color == "#ff0000"
         assert s.visible is False
@@ -58,7 +55,7 @@ class TestWaveSegment:
         assert s2 == s
 
 
-# ── WaveStatsConfig ──────────────────────────────────────────────────────────
+# WaveStatsConfig
 
 
 class TestWaveStatsConfig:
@@ -90,9 +87,7 @@ class TestWaveStatsConfig:
 
     def test_legacy_segments_field_ignored(self):
         """Old JSON containing a flat ``segments`` key is silently dropped."""
-        cfg = WaveStatsConfig.model_validate(
-            {"segments": [{"s_lo_mm": 0.0, "s_hi_mm": 10.0}]}
-        )
+        cfg = WaveStatsConfig.model_validate({"segments": [{"s_lo_mm": 0.0, "s_hi_mm": 10.0}]})
         assert cfg.segments_by_frame == {}
 
     def test_peak_prominence_k_lower_bound(self):
@@ -123,7 +118,7 @@ class TestWaveStatsConfig:
         assert cfg2 == cfg
 
 
-# ── ProfileLineData (unchanged in v2) ────────────────────────────────────────
+# ProfileLineData
 
 
 class TestProfileLineData:
@@ -156,7 +151,7 @@ class TestProfileLineData:
         assert pl2.label == pl.label
 
 
-# ── AnnotationSchema integration ─────────────────────────────────────────────
+# AnnotationSchema integration
 
 
 class TestAnnotationSchemaIntegration:

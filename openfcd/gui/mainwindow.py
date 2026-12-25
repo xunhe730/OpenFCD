@@ -1,31 +1,78 @@
+"""Application main window: wires the panels, controllers and scene views together."""
+
 from __future__ import annotations
 
+import json
+import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
-
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QMainWindow, QSplitter, QWidget, QVBoxLayout,
-    QStackedWidget, QFileDialog, QMessageBox, QProgressDialog, QApplication,
+    QApplication,
+    QFileDialog,
+    QInputDialog,
+    QMainWindow,
+    QMessageBox,
+    QProgressDialog,
     QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
 
+from openfcd import __version__
 from openfcd.gui import tokens
-from openfcd.gui.icons import get_app_icon
-from openfcd.gui.panels import SimTree, SceneTabs, PropertiesPanel
-from openfcd.gui.panels.sim_tree import NodeType
-from openfcd.gui.widgets.title_bar import TitleBarWidget
-from openfcd.gui.widgets.status_bar import StatusBar
-from openfcd.gui.widgets.toolbar import Toolbar
-from openfcd.gui.widgets.preview_widget import PreviewWidget
 from openfcd.gui.controllers import RunController, SessionController
+from openfcd.gui.controllers.auto_mask_workflow_controller import AutoMaskWorkflowController
+from openfcd.gui.controllers.export_controller import ExportController
+from openfcd.gui.controllers.image_scale import ImageScale
+from openfcd.gui.controllers.run_result_loader import RunResultBundle, RunResultLoader
+from openfcd.gui.controllers.scene_coordinator import SceneCoordinator
+from openfcd.gui.controllers.single_frame_runner import SingleFrameRunner
 from openfcd.gui.controllers.view_router import ViewRouter
+from openfcd.gui.icons import get_app_icon
+from openfcd.gui.panels import PropertiesPanel, SimTree
+from openfcd.gui.panels.sim_tree import ROLE_NODE_TYPE, NodeType
 from openfcd.gui.preferences import get_prefs
+from openfcd.gui.widgets.preview_widget import AnnotationMode, PreviewWidget
+from openfcd.gui.widgets.status_bar import StatusBar
+from openfcd.gui.widgets.title_bar import TitleBarWidget
+from openfcd.gui.widgets.toolbar import Toolbar
+from openfcd.gui.workers.single_frame_worker import SingleFrameWorker
+from openfcd.pipeline.frame_polygons import resolve_body_polygon_for_frame
+from openfcd.pipeline.scale import body_padding_px, project_scale
+
+# Backwards-compatible alias for code that imports the worker from this module.
+_SingleFrameWorker = SingleFrameWorker
+
+
+def _select_auto_mask_overlay_run(
+    workflow: dict,
+    active: dict,
+    frame_name: str,
+) -> str | None:
+    """Return the run whose raw mask to overlay, or None if a manual anchor applies."""
+    anchors = workflow.get("anchors", {}) or {}
+    frames = workflow.get("frames", {}) or {}
+    anchor = anchors.get(frame_name, {}) if isinstance(anchors, dict) else {}
+    frame = frames.get(frame_name, {}) if isinstance(frames, dict) else {}
+    source = None
+    if isinstance(anchor, dict):
+        source = anchor.get("source")
+    if source is None and isinstance(frame, dict):
+        source = frame.get("source")
+    if source in {"manual_anchor", "manual_override"}:
+        return None
+    run_id = workflow.get("candidate_run_id") or active.get("run_id")
+    return str(run_id) if run_id else None
 
 
 def _apply_optical_preset(project, preset: str) -> bool:
-    """Update preset and keep preset-backed layer defaults consistent."""
+    """Set the optical preset and its default layers; return False for an unknown preset."""
 
     valid_presets = {"pattern_below_window", "immersed_pattern", "custom"}
     if preset not in valid_presets:
@@ -40,7 +87,12 @@ def _apply_optical_preset_with_dimensions(
     glass_thickness_mm: float | None = None,
     fluid_depth_mm: float | None = None,
 ) -> bool:
-    """Update preset-backed optical layers from explicit geometry dimensions."""
+    """Set the optical preset, with layer thicknesses in mm.
+
+    Default layers are rebuilt if the preset changes, no layers exist or a
+    thickness is given; ``custom`` layers are left alone. Returns False for an
+    unknown preset.
+    """
     from openfcd.geometry.optical import get_default_layers
 
     valid_presets = {"pattern_below_window", "immersed_pattern", "custom"}
@@ -63,10 +115,10 @@ def _apply_optical_preset_with_dimensions(
 
 
 def _repair_optical_config(project, session) -> bool:
-    """Auto-repair old projects with empty optical layers.
+    """Fill in the missing layers of a preset-backed optical stack.
 
-    Only repairs preset!=custom with layers=[] — silent + dirty flag.
-    Returns True if repair was performed.
+    Acts only when the preset is not ``custom`` and the layer list is empty,
+    and then marks the session dirty. Returns True if a repair was made.
     """
     stack = project.geometry.optical_stack
     if stack.preset != "custom" and not stack.layers:
@@ -76,12 +128,119 @@ def _repair_optical_config(project, session) -> bool:
     return False
 
 
-def _parse_workers_value(workers_str: str) -> int | None:
-    """Parse workers string from ComputePanel.
+def _project_reference_images(project_dir: Path, project) -> list[dict[str, str]]:
+    """List the reference images of a project as tree entries, separate from its frames."""
+    references: list[dict[str, str]] = []
+    built_preview = project_dir / "reference_built.jpg"
+    source = str(project.reference.source or "")
+    source_stem = Path(source).stem if source else ""
+    source_name = Path(source).name if source else ""
+    active_id = str(getattr(project.reference, "active_id", "") or "")
+    manifest: dict = {}
+    manifest_path = project_dir / "reference_manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    ref_id = str(
+        manifest.get("reference_id")
+        or getattr(project.reference, "build_params", {}).get("source_reference_id")
+        or "external reference"
+    )
+    source_count = manifest.get("source", {}).get("frame_count")
+    count_detail = f" · {source_count} frames" if source_count else ""
+    label = f"Reference · external mean · {ref_id}{count_detail}"
+    tooltip = (
+        f"External reference mean\nSource: {ref_id}\nFrames: {source_count or 'unknown'}\n"
+        f"Artifact: {built_preview.name}\nThis is not a full-sequence reconstruction."
+    )
+    build_params = getattr(project.reference, "build_params", None) or {}
+    if not manifest and build_params.get("n"):
+        # Built from the project's own frames in the frame selection dialog.
+        summary = f"{build_params.get('reducer') or 'mean'} of {build_params['n']} frames"
+        label = f"Reference · {summary}"
+        tooltip = f"Reference image: {summary} of this project\nFile: {built_preview.name}"
+    if built_preview.is_file() and (
+        getattr(project.reference, "mode", "") == "build" or source_stem == "reference_built"
+    ):
+        references.append(
+            {
+                "path": str(built_preview),
+                "kind": "synthesized",
+                "label": label,
+                "tooltip": tooltip,
+                "is_current": not active_id and built_preview.name == source_name,
+            }
+        )
 
-    Returns:
-        int: number of workers (-1 for auto), or None if invalid.
-    """
+    sample = project_dir / "reference_sample.png"
+    if sample.is_file():
+        source_frame = str(
+            (manifest.get("reference_sample_png") or {}).get("source_frame") or "unknown frame"
+        )
+        references.append(
+            {
+                "path": str(sample),
+                "kind": "sample",
+                "label": f"Reference · external single sample · {ref_id} · {source_frame}",
+                "tooltip": (
+                    f"One raw frame of the external reference, not a mean or reconstruction.\n"
+                    f"Source: {ref_id}\nFrame: {source_frame}\nArtifact: {sample.name}"
+                ),
+                "is_current": sample.name == source_name,
+            }
+        )
+    # Candidate-library entries join the built/sample pair in the same non-frame
+    # tree branch, so frame indices are unaffected.
+    known = {Path(item["path"]).resolve() for item in references}
+    for candidate in list(getattr(project.reference, "candidates", []) or []):
+        from openfcd.core.reference_candidates import candidate_review_status
+
+        artifacts = candidate.get("artifacts", {})
+        preview_rel = artifacts.get("preview") or artifacts.get("array")
+        if not preview_rel:
+            continue
+        preview = project_dir / str(preview_rel)
+        if not preview.is_file() or preview.resolve() in known:
+            continue
+        review_status = candidate_review_status(candidate)
+        compatibility = str(candidate.get("compatibility", {}).get("status") or "not assessed")
+        nodes = list(candidate.get("graph", {}).get("nodes", []) or [])
+        source_node = next((item for item in nodes if item.get("kind") == "sources"), {})
+        candidate_count = source_node.get("count")
+        candidate_count_detail = f" · {candidate_count} frames" if candidate_count else ""
+        kind = str(candidate.get("kind", "candidate"))
+        kind_label = {
+            "masked_mean_reconstructed": "full-sequence masked reconstruction",
+            "single": "imported single frame",
+            "legacy": "legacy external reference",
+        }.get(kind, kind.replace("_", " "))
+        candidate_id = str(candidate.get("id", preview.name))
+        references.append(
+            {
+                "path": str(preview),
+                "kind": str(candidate.get("kind", "candidate")),
+                "label": (
+                    f"Reference · {kind_label} · {candidate_id}{candidate_count_detail}"
+                    f" · review: {review_status}"
+                ),
+                "tooltip": (
+                    f"Candidate ID: {candidate_id}\nType: {kind_label}\n"
+                    f"Source frames: {candidate_count or 'not applicable'}\n"
+                    f"Review: {review_status}\nCompatibility: {compatibility}\n"
+                    f"Label: {candidate.get('label', '')}\nArtifact: {preview.relative_to(project_dir)}"
+                ),
+                "is_current": candidate.get("id") == active_id,
+                "candidate_id": candidate_id,
+                "review_status": review_status,
+                "compatibility_status": compatibility,
+            }
+        )
+    return references
+
+
+def _parse_workers_value(workers_str: str) -> int | None:
+    """Parse the workers field: -1 for "auto" or blank, None if not an integer."""
     workers_str = workers_str.strip()
     if workers_str.lower() in ("auto", ""):
         return -1
@@ -91,77 +250,33 @@ def _parse_workers_value(workers_str: str) -> int | None:
         return None
 
 
-class _SingleFrameWorker(QThread):
-    """Background thread for single-frame compute preview."""
-    frame_done = pyqtSignal(object, object)  # eta_mm overlay, eta_mm cropped
-    frame_failed = pyqtSignal(str)           # error message
-    frame_progress = pyqtSignal(int, str)    # pct (0-100), stage label
-    reference_resolved = pyqtSignal(object)  # np.ndarray, for cache write-back
+def _directory_size_bytes(path: Path) -> int:
+    """Return the total file size under ``path``, skipping unreadable entries."""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for filename in files:
+                try:
+                    total += (Path(root) / filename).stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
 
-    def __init__(
-        self,
-        project,
-        project_dir: Path,
-        frame_path: Path,
-        annotation,
-        cached_reference=None,
-    ) -> None:
-        super().__init__()
-        self._project = project
-        self._project_dir = project_dir
-        self._frame_path = frame_path
-        self._annotation = annotation
-        self._cached_reference = cached_reference
-        from openfcd.pipeline.base import CancelToken
-        self._cancel_token = CancelToken()
 
-    def cancel(self) -> None:
-        """Request cancellation of the current single-frame compute."""
-        self._cancel_token.cancel()
+def _format_file_size(size_bytes: int) -> str:
+    value = float(max(0, size_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit in {"B", "KB"} else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TB"
 
-    def run(self) -> None:
-        try:
-            from openfcd.cli.cmd_run import _build_geom_params, _resolve_reference
-            from openfcd.pipeline.base import CancelledError
-            from openfcd.pipeline.frame import (
-                FrameInputsSnapshot,
-                build_frame_inputs,
-                compute_frame,
-            )
-
-            geom = _build_geom_params(self._project)
-            self.frame_progress.emit(2, "Loading reference…")
-            self._cancel_token.check()
-            if self._cached_reference is not None:
-                ref_img = self._cached_reference
-            else:
-                ref_img = _resolve_reference(self._project, self._project_dir)
-                self.reference_resolved.emit(ref_img)
-            self.frame_progress.emit(8, "Loading frame…")
-            self._cancel_token.check()
-
-            snapshot = FrameInputsSnapshot.from_session(
-                self._annotation, self._project, geom, ref_img
-            )
-            inputs = build_frame_inputs(snapshot, self._frame_path, fast_preview=True)
-            if inputs.def_img.shape != ref_img.shape:
-                self.frame_failed.emit(
-                    f"Shape mismatch: ref={ref_img.shape}, frame={inputs.def_img.shape}"
-                )
-                return
-            result = compute_frame(
-                inputs,
-                progress_cb=lambda pct, lbl: self.frame_progress.emit(pct, lbl),
-                cancel=self._cancel_token,
-            )
-            self.frame_done.emit(result.eta_mm, result.eta_mm)
-
-        except CancelledError:
-            self.frame_failed.emit("Compute cancelled")
-        except Exception as exc:
-            self.frame_failed.emit(str(exc))
 
 class MainWindow(QMainWindow):
+    """Main window holding the project tree, preview and scene views, and properties."""
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("OpenFCD")
@@ -171,11 +286,22 @@ class MainWindow(QMainWindow):
         self._apply_initial_geometry()
         self._session = SessionController(self)
         self._run_ctrl = RunController(self)
-        # Run-result state (populated on Run completion; used for per-frame η preview)
-        self._run_eta_frames = None      # np.ndarray (N,H,W) or None
-        self._run_eta_mean = None        # np.ndarray (H,W) or None
-        # Per-frame η cache: populated by single-frame compute AND full Run.
-        # Keyed by frame index; cleared when a new project opens.
+        self._frame_runner = SingleFrameRunner(self)
+        self._auto_mask_flow = AutoMaskWorkflowController(self)
+        self._run_result_loader = RunResultLoader()
+        self._scene_coord = SceneCoordinator(self)
+        self._exporter = ExportController(self)
+        self._image_scale = ImageScale(self)
+        self._compute_queue: list[int] = []  # frame indices still to compute
+        self._mask_redraw_in_progress = False
+        self._auto_mask_manual_edit_pending = False
+        # Results of the loaded run, used for the per-frame η preview.
+        self._run_eta_frames = None  # np.ndarray (N,H,W) or None
+        self._run_eta_mean = None  # np.ndarray (H,W) or None
+        self._loaded_run_id: str | None = None
+        # Per-frame η keyed by frame index, filled by single-frame compute and by
+        # loaded runs; cleared when a project opens, a new run starts or the
+        # loaded run is deleted.
         self._frame_eta_cache: dict[int, np.ndarray] = {}
         self._setup_ui()
         self._connect_signals()
@@ -190,65 +316,55 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ── Title bar (32px) ──
         self._title_bar = TitleBarWidget(self)
         root.addWidget(self._title_bar)
 
         self._toolbar = Toolbar(parent=self)
         self._toolbar.new_project_clicked.connect(self._on_new)
         self._toolbar.open_clicked.connect(self._on_open)
-        self._toolbar.save_clicked.connect(self._session.save)
+        self._toolbar.save_clicked.connect(self._on_save)
         self._toolbar.run_clicked.connect(self._on_run)
         self._toolbar.cancel_clicked.connect(self._on_cancel)
         root.addWidget(self._toolbar)
 
-        # ── Center splitter ──
         self._main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self._main_splitter.setChildrenCollapsible(False)
 
-        # Left: SimTree (280px)
+        # Left: project tree
         self._sim_tree = SimTree(self)
         self._sim_tree.populate()
         self._main_splitter.addWidget(self._sim_tree)
 
-        # Center: Stacked preview area
+        # Center: stacked preview area
         center_col = QWidget()
         center_layout = QVBoxLayout(center_col)
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(0)
 
-        # Central stack: index 0 = placeholder, expanded later with
-        # PreviewWidget / thumbnail grid / SceneTabs (post-processing only)
+        # Stack pages: welcome label, image preview, scene container.
         self._center_stack = QStackedWidget()
         self._view_router = ViewRouter(self._center_stack)
 
-        # Placeholder welcome label
         from PyQt6.QtWidgets import QLabel
+
         self._welcome = QLabel("Open or create a project to get started.")
         self._welcome.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._welcome.setStyleSheet(
-            f"color: {tokens.TEXT_MUTED}; font-size: 14px; padding: 40px;"
-        )
+        self._welcome.setStyleSheet(f"color: {tokens.TEXT_MUTED}; font-size: 14px; padding: 40px;")
         self._center_stack.addWidget(self._welcome)  # index 0
 
-        # PreviewWidget — image viewer + frame slider
         self._preview = PreviewWidget(self)
         self._center_stack.addWidget(self._preview)  # index 1
 
-        # SceneTabs — hidden by default, shown only for post-processing viz
-        self._scene_tabs = SceneTabs(self)
-        self._scene_tabs.setVisible(False)
-        self._center_stack.addWidget(self._scene_tabs)  # index 2
-
-        # SceneContainer — routes scene type to dedicated view (index 3)
+        # The scene container routes each scene type to its own view.
         from openfcd.gui.scenes.scene_container import SceneContainer
+
         self._scene_container = SceneContainer(self, session_controller=self._session)
-        self._center_stack.addWidget(self._scene_container)  # index 3
+        self._center_stack.addWidget(self._scene_container)  # index 2
 
         center_layout.addWidget(self._center_stack, 1)
         self._main_splitter.addWidget(center_col)
 
-        # Right: PropertiesPanel
+        # Right: properties panel
         self._properties = PropertiesPanel(self)
         self._main_splitter.addWidget(self._properties)
 
@@ -256,43 +372,74 @@ class MainWindow(QMainWindow):
         ss = self._prefs.splitter_state
         if ss:
             from PyQt6.QtCore import QByteArray
+
             self._main_splitter.restoreState(QByteArray(ss))
         root.addWidget(self._main_splitter, 1)
 
-        # Track loaded frames for slider/preview
         self._frames: list[Path] = []
         self._current_frame_idx: int = -1
+        self._selected_reference_path: Path | None = None
 
-        # Track current scene selection and per-scene slider positions
+        # Current scene selection and per-scene slider positions
         self._current_scene_id: str | None = None
-        self._scene_slider_pos: dict[str, int] = {}   # scene_id → last slider index
+        self._scene_slider_pos: dict[str, int] = {}  # scene_id → last slider index
 
-        # Register view handlers
-        self._view_router.register("image_frame", lambda s, c: self._handle_image_frame(s, c))
-        self._view_router.register("images",      lambda s, c: self._handle_images(s, c))
-        self._view_router.register("scene_item",  lambda s, c: self._handle_scene_item(s, c))
+        self._view_router.register(
+            "image_frame", lambda s, c: self._scene_coord.handle_image_frame(s, c)
+        )
+        self._view_router.register(
+            "reference_image", lambda s, c: self._scene_coord.handle_reference_image(s, c)
+        )
+        self._view_router.register("images", lambda s, c: self._scene_coord.handle_images(s, c))
+        self._view_router.register("run_item", lambda s, c: self._scene_coord.handle_run_item(s, c))
+        self._view_router.register(
+            "scene_item", lambda s, c: self._scene_coord.handle_scene_item(s, c)
+        )
         self._view_router.set_default(lambda s, c: None)
 
-        # ── Status bar (22px) ──
         self._status_bar = StatusBar(self)
         self._status_bar.set_items(["Ready"])
         root.addWidget(self._status_bar)
 
     def _connect_signals(self) -> None:
-        self._sim_tree.node_selected.connect(self._on_node_selected)
+        self._sim_tree.node_selected.connect(self._scene_coord.on_node_selected)
         self._sim_tree.set_reference_requested.connect(self._on_set_reference)
+        self._sim_tree.set_reference_path_requested.connect(self._on_set_reference_path)
+        self._sim_tree.approve_reference_candidate_requested.connect(
+            self._on_approve_reference_candidate
+        )
+        self._sim_tree.build_full_sequence_reference_requested.connect(
+            self._on_build_full_sequence_reference
+        )
+        self._sim_tree.import_single_reference_requested.connect(self._on_import_single_reference)
+        self._sim_tree.assess_active_reference_requested.connect(self._on_assess_active_reference)
         self._sim_tree.compute_frame_requested.connect(self._on_compute_frame)
-        self._sim_tree.new_scene_requested.connect(self._on_new_scene_requested)
-        self._sim_tree.delete_scene_requested.connect(self._on_delete_scene_requested)
-        self._sim_tree.duplicate_scene_requested.connect(self._on_duplicate_scene_requested)
-        self._sim_tree.export_scene_requested.connect(self._on_export_scene_png)
-        self._sim_tree.reveal_scene_requested.connect(self._on_reveal_scene)
-        self._scene_container.scene_changed.connect(self._on_scene_changed)
+        self._sim_tree.new_scene_requested.connect(self._scene_coord.on_new_scene_requested)
+        self._sim_tree.delete_scene_requested.connect(self._scene_coord.on_delete_scene_requested)
+        self._sim_tree.duplicate_scene_requested.connect(
+            self._scene_coord.on_duplicate_scene_requested
+        )
+        self._sim_tree.export_scene_requested.connect(self._exporter.on_export_scene_png)
+        self._sim_tree.reveal_scene_requested.connect(self._scene_coord.on_reveal_scene)
+        self._scene_container.scene_changed.connect(self._scene_coord.on_scene_changed)
         self._sim_tree.frame_disabled_requested.connect(self._on_disable_frame)
         self._sim_tree.frame_enabled_requested.connect(self._on_enable_frame)
         self._sim_tree.frames_disabled_requested.connect(self._on_disable_frames)
         self._sim_tree.frames_enabled_requested.connect(self._on_enable_frames)
         self._sim_tree.frames_compute_requested.connect(self._on_compute_frames)
+        self._sim_tree.runs_delete_requested.connect(self._on_delete_runs)
+        self._properties.run_summary_panel.qc_summary_clicked.connect(
+            self._scene_coord.on_qc_summary_requested
+        )
+        self._properties.run_summary_panel.view_eta_clicked.connect(
+            self._scene_coord.on_view_run_eta_requested
+        )
+        self._properties.run_summary_panel.view_eta_samples_clicked.connect(
+            self._scene_coord.on_view_run_eta_samples_requested
+        )
+        self._properties.run_summary_panel.view_rms_clicked.connect(
+            self._scene_coord.on_view_run_rms_requested
+        )
         self._title_bar.menu_requested.connect(self._on_menu_requested)
         self._session.session_opened.connect(self._on_session_opened)
         self._session.session_modified.connect(self._on_session_dirty)
@@ -300,37 +447,70 @@ class MainWindow(QMainWindow):
         self._run_ctrl.stage_event.connect(self._on_stage_event)
         self._run_ctrl.run_finished.connect(self._on_run_finished)
         self._run_ctrl.run_failed.connect(self._on_run_failed)
+        self._frame_runner.frame_done.connect(self._on_single_frame_done)
+        self._frame_runner.frame_failed.connect(self._on_single_frame_failed)
+        self._frame_runner.frame_progress.connect(self._on_single_frame_progress)
+        self._frame_runner.reference_resolved.connect(self._session.cache_reference)
+        self._frame_runner.worker_finished.connect(self._drain_compute_queue)
+        self._image_scale.measured.connect(self._on_image_scale_measured)
         self._toolbar.preview_changed.connect(self._on_preview_changed)
         self._toolbar.overlap_changed.connect(self._on_overlap_changed)
         self._toolbar.colorbar_changed.connect(self._on_colorbar_changed)
-        # Preview export PNG via right-click context menu
-        self._preview.export_png_requested.connect(self._export_current_view_png)
-        # Preview pixel hover → status bar
+        # PNG export from the preview context menu
+        self._preview.export_png_requested.connect(self._exporter.export_current_view_png)
         self._preview.pixel_hovered.connect(self._on_pixel_hover)
-        # Preview frame slider → show that frame
+        self._preview.image_displayed.connect(self._scene_coord.on_preview_image_displayed)
         self._preview.frame_changed.connect(self._on_slider_frame_changed)
-        self._preview.preview_mode_changed.connect(self._on_preview_mode_changed)
-        # Properties panel action buttons
-        self._properties.set_ref_clicked.connect(
-            lambda: self._on_set_reference(self._current_frame_idx)
-        )
+        self._properties.set_ref_clicked.connect(self._on_set_reference_selected)
         self._properties.compute_frame_clicked.connect(
             lambda: self._on_compute_frame(self._current_frame_idx)
         )
         self._properties.run_all_clicked.connect(self._on_run)
         viz = self._properties.viz_settings_panel
-        viz.apply_clicked.connect(self._on_viz_apply)
-        viz.reset_clicked.connect(self._on_viz_reset)
-        viz.export_png_clicked.connect(lambda: self._export_current_scene_rendered("png"))
-        viz.export_pdf_clicked.connect(lambda: self._export_current_scene_rendered("pdf"))
-        viz.export_csv_clicked.connect(lambda: self._status_bar.set_items(["Ready", "CSV export not available for this scene"]))
-        # Annotation buttons → preview annotation mode
+        viz.apply_clicked.connect(self._scene_coord.on_viz_apply)
+        viz.reset_clicked.connect(self._scene_coord.on_viz_reset)
+        viz.export_png_clicked.connect(lambda: self._exporter.export_current_scene_rendered("png"))
+        viz.export_pdf_clicked.connect(lambda: self._exporter.export_current_scene_rendered("pdf"))
         self._properties.draw_roi_clicked.connect(self._on_start_roi)
         self._properties.draw_mask_clicked.connect(self._on_start_mask)
+        self._properties.trace_body_edge_clicked.connect(self._on_start_edge)
+        self._properties.cancel_drawing_clicked.connect(self._on_cancel_drawing)
+        self._properties.auto_mask_clicked.connect(self._on_auto_mask_start_or_continue)
+        self._properties.mask_mode_changed.connect(self._on_mask_mode_changed)
+        self._properties.auto_mask_next_clicked.connect(self._on_auto_mask_next)
+        self._properties.auto_mask_mark_present_clicked.connect(self._on_auto_mask_confirm)
+        self._properties.auto_mask_mark_partial_clicked.connect(
+            lambda: self._on_auto_mask_mark("partial")
+        )
+        self._properties.auto_mask_mark_absent_clicked.connect(
+            lambda: self._on_auto_mask_mark("absent")
+        )
+        self._properties.auto_mask_mark_skipped_clicked.connect(
+            lambda: self._on_auto_mask_mark("skipped")
+        )
+        self._properties.auto_mask_redraw_clicked.connect(self._on_redraw_current_mask)
+        self._properties.auto_mask_infer_clicked.connect(self._on_auto_mask_infer)
+        self._properties.auto_mask_accept_clicked.connect(self._on_auto_mask_accept)
+        self._properties.auto_mask_cancel_clicked.connect(self._auto_mask_flow.cancel)
         self._properties.clear_annotation_clicked.connect(self._on_clear_annotation)
-        # Preview annotation completion → update session + panel
+        self._auto_mask_flow.workflow_changed.connect(
+            self._properties.image_properties_panel.set_auto_mask_workflow
+        )
+        self._auto_mask_flow.frame_states_changed.connect(self._sim_tree.set_frame_mask_states)
+        self._auto_mask_flow.navigate_to_frame.connect(self._navigate_to_frame_name)
+        self._auto_mask_flow.status_changed.connect(
+            lambda message: self._status_bar.set_items([message])
+        )
+        self._auto_mask_flow.progress_changed.connect(self._on_auto_mask_progress)
+        self._auto_mask_flow.busy_changed.connect(self._on_auto_mask_busy_changed)
+        self._auto_mask_flow.candidate_completed.connect(self._on_auto_mask_candidate_completed)
+        self._auto_mask_flow.candidate_accepted.connect(self._on_auto_mask_candidate_accepted)
+        self._auto_mask_flow.project_mask_mode_requested.connect(self._set_project_mask_mode)
+        self._auto_mask_flow.failed.connect(self._on_auto_mask_failed)
         self._preview.roi_completed.connect(self._on_roi_completed)
         self._preview.mask_completed.connect(self._on_mask_completed)
+        self._preview.edge_completed.connect(self._on_edge_completed)
+        self._preview.annotation_cancelled.connect(self._on_annotation_cancelled)
         self._preview.point_placed.connect(self._on_point_placed)
         self._properties.dilate_changed.connect(self._on_dilate_changed)
         self._properties.highpass_sigma_changed.connect(self._on_highpass_sigma_changed)
@@ -338,337 +518,42 @@ class MainWindow(QMainWindow):
         self._properties.edge_nan_changed.connect(self._on_edge_nan_changed)
         self._properties.small_hole_fill_changed.connect(self._on_small_hole_fill_changed)
 
-        # ⌘N shortcut: New η Map when a Scene node is selected, else New Project
-        from PyQt6.QtGui import QShortcut, QKeySequence
+        from PyQt6.QtGui import QKeySequence, QShortcut
+
         self._shortcut_new_eta = QShortcut(QKeySequence("Ctrl+N"), self)
         self._shortcut_new_eta.activated.connect(self._on_shortcut_new_eta)
+        self._shortcut_save = QShortcut(QKeySequence(QKeySequence.StandardKey.Save), self)
+        self._shortcut_save.activated.connect(self._on_save)
 
     def _on_shortcut_new_eta(self) -> None:
-        """⌘N — trigger New η Map when a Scene node is selected."""
+        """Create an η map if a scene node is selected, otherwise a new project (Ctrl/⌘+N)."""
         item = self._sim_tree.currentItem()
         if item is None:
             self._on_new()  # no selection → fall back to New Project
             return
-        from openfcd.gui.panels.sim_tree import ROLE_NODE_TYPE
         node_type = item.data(0, ROLE_NODE_TYPE)
         if node_type in (NodeType.SCENE_ITEM, NodeType.SCENES):
-            self._on_new_scene_requested("eta_map")
+            self._scene_coord.on_new_scene_requested("eta_map")
         else:
             self._on_new()
 
-    # ── Scene signal handlers ────────────────────────────────────────
-    def _on_new_scene_requested(self, scene_type: str) -> None:
-        """Open FramePickerDialog, create a SceneSpec, add to session, navigate."""
-        if not self._session.has_project:
-            return
-        if not self._frames:
-            QMessageBox.information(self, "No Frames",
-                "请先打开一个包含图像帧的项目。\nNo image frames loaded.")
-            return
-
-        # Check if a Run exists (needed to display η)
-        run_exists = bool(self._run_eta_frames is not None or self._run_eta_mean is not None)
-        if not run_exists and self._session.project_path:
-            runs_dir = self._session.project_path / "runs"
-            run_exists = runs_dir.is_dir() and any(runs_dir.iterdir())
-
-        from openfcd.gui.dialogs.frame_picker import FramePickerDialog
-        if not run_exists:
-            QMessageBox.information(self, "Run First",
-                f"创建 {scene_type} Scene 需要先完成一次 Run。\n"
-                "Please run a computation first.")
-            return
-
-        proj = self._session.project if self._session.has_project else None
-        excluded = set(proj.data.disabled_frame_indices) if proj else set()
-        # The reference frame produces zero η by construction (it IS the
-        # reference), and may not even be present in the run's results.h5.
-        # Always exclude it from scene selection so the slider does not show
-        # a phantom noise frame.
-        if proj and proj.reference.source:
-            for i, f in enumerate(self._frames):
-                if f.name == proj.reference.source:
-                    excluded.add(i)
-                    break
-        preselected = [i for i in range(len(self._frames)) if i not in excluded]
-        dialog = FramePickerDialog(
-            self,
-            frames=self._frames,
-            run_exists=run_exists,
-            preselected=preselected,
-            disabled=sorted(excluded),
-        )
-        if dialog.exec() != FramePickerDialog.DialogCode.Accepted:
-            return
-
-        indices = dialog.selected_indices()
-        if not indices:
-            return
-
-        import uuid
-        import datetime
-        from openfcd.io.scene import SceneSpec, SceneType
-        type_map = {"eta_map": SceneType.ETA_MAP, "profile": SceneType.PROFILE, "rms": SceneType.RMS}
-        name_map = {"eta_map": "η Map", "profile": "Profile", "rms": "RMS"}
-
-        # Bind to latest run_id if available
-        run_id = None
-        if self._session.project_path:
-            runs_dir = self._session.project_path / "runs"
-            if runs_dir.is_dir():
-                dirs = sorted(d.name for d in runs_dir.iterdir() if d.is_dir())
-                run_id = dirs[-1] if dirs else None
-
-        spec = SceneSpec(
-            id=str(uuid.uuid4())[:8],
-            name=f"{name_map.get(scene_type, scene_type)} {len(self._session.scenes) + 1}",
-            type=type_map.get(scene_type, SceneType.ETA_MAP),
-            frame_indices=indices,
-            created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            run_id=run_id,
-        )
-        self._session.add_scene(spec)
-        self._sim_tree.populate_scenes(self._session.scenes)
-        self._status_bar.set_items(["Ready", f"Scene created: {spec.name}"])
-
-        # Navigate immediately to the new scene
-        self._scene_container.show_scene(spec, self._session.project_path, 0)
-        self._center_stack.setCurrentWidget(self._scene_container)
-        self._current_scene_id = spec.id
-        self._sync_viz_panel(spec)
-        self._toolbar.set_preview_available(False)
-
-    def _on_delete_scene_requested(self, scene_id: str) -> None:
-        reply = QMessageBox.question(
-            self, "Delete Scene",
-            "Delete this scene? This cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self._session.remove_scene(scene_id)
-            self._sim_tree.populate_scenes(self._session.scenes)
-            self._status_bar.set_items(["Ready", "Scene deleted"])
-
-    def _on_duplicate_scene_requested(self, scene_id: str) -> None:
-        from openfcd.io.scene import SceneSpec
-        import uuid
-        import datetime
-        for spec in self._session.scenes:
-            if spec.id == scene_id:
-                new_spec = SceneSpec(
-                    id=str(uuid.uuid4())[:8],
-                    name=f"{spec.name} (copy)",
-                    type=spec.type,
-                    frame_indices=list(spec.frame_indices),
-                    viz_params=dict(spec.viz_params),
-                    profile_lines=spec.profile_lines,
-                    created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    run_id=spec.run_id,
-                )
-                self._session.add_scene(new_spec)
-                self._sim_tree.populate_scenes(self._session.scenes)
-                self._status_bar.set_items(["Ready", f"Duplicated: {new_spec.name}"])
-                return
-
-    def _on_reveal_scene(self, scene_id: str) -> None:
-        """Open the OS file browser at the scene's JSON file location."""
-        if not self._session.project_path:
-            return
-        scenes_dir = self._session.project_path / "scenes"
-        scene_file = scenes_dir / f"{scene_id}.json"
-        target = scene_file if scene_file.exists() else scenes_dir
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-
-    def _current_scene_spec(self):
-        if not self._current_scene_id:
-            return None
-        return next((s for s in self._session.scenes if s.id == self._current_scene_id), None)
-
-    def _persist_scene(self, spec) -> None:
-        self._session.update_scene(spec)
-        self._session.save()
-        self._sim_tree.populate_scenes(self._session.scenes)
-        if "_properties" in self.__dict__ and hasattr(self._properties, "show_figure_properties"):
-            self._properties.show_figure_properties("scene_item")
-        if spec is not None and hasattr(self._sim_tree, "find_scene_item"):
-            item = self._sim_tree.find_scene_item(spec.id)
-            if item is not None:
-                if hasattr(self._sim_tree, "blockSignals"):
-                    self._sim_tree.blockSignals(True)
-                if hasattr(self._sim_tree, "setCurrentItem"):
-                    self._sim_tree.setCurrentItem(item)
-                if hasattr(self._sim_tree, "blockSignals"):
-                    self._sim_tree.blockSignals(False)
-                self._current_scene_id = spec.id
-                if "_properties" in self.__dict__:
-                    self._sync_viz_panel(spec)
-
-    def _on_scene_changed(self, spec) -> None:
-        self._current_scene_id = spec.id
-        self._persist_scene(spec)
-        self._status_bar.set_items(["Ready", f"Scene updated: {spec.name}"])
-
-    def _sync_viz_panel(self, spec) -> None:
-        panel = self._properties.viz_settings_panel
-        scene_type = spec.type.value if hasattr(spec.type, "value") else str(spec.type)
-        panel.load_viz_params(scene_type, spec.viz_params or {})
-
-    def _on_viz_apply(self, params: dict) -> None:
-        spec = self._current_scene_spec()
-        if spec is None:
-            return
-        updated = spec.model_copy(update={"viz_params": dict(params)})
-        self._persist_scene(updated)
-        self._scene_container.apply_viz(params)
-        if "_center_stack" in self.__dict__:
-            self._center_stack.setCurrentWidget(self._scene_container)
-        self._status_bar.set_items(["Ready", f"Visualization updated: {updated.name}"])
-
-    def _on_viz_reset(self) -> None:
-        spec = self._current_scene_spec()
-        if spec is None:
-            return
-        from openfcd.gui.scenes.viz_defaults import scene_defaults
-        scene_type = spec.type.value if hasattr(spec.type, "value") else str(spec.type)
-        params = scene_defaults(scene_type)
-        self._properties.viz_settings_panel.load_viz_params(scene_type, params)
-        self._on_viz_apply(params)
-
-    @staticmethod
-    def _figure_id_for_scene(spec) -> str | None:
-        from openfcd.io.scene import SceneType
-        mapping = {
-            SceneType.ETA_MAP: "eta_heatmap",
-            SceneType.PROFILE: "wavelength_profile",
-            SceneType.RMS: "rms_map",
-        }
-        return mapping.get(spec.type)
-
-    # ── Node routing ────────────────────────────────────────────────
-    def _on_node_selected(self, key: str) -> None:
-        """Route tree selection to center preview + right panel."""
-        self._properties.show_figure_properties(key)
-        self._view_router.route(key, {"key": key})
-
-    def _handle_image_frame(self, stack, ctx: dict) -> None:
-        """Show the selected frame image in the preview."""
-        item = self._sim_tree.currentItem()
-        if item:
-            from openfcd.gui.panels.sim_tree import ROLE_DATA
-            idx = item.data(0, ROLE_DATA)
-            if idx is not None and 0 <= idx < len(self._frames):
-                self._current_frame_idx = idx
-                self._preview.set_image(self._frames[idx])
-                self._preview.set_slider_value(idx)
-                stack.setCurrentWidget(self._preview)
-                # Restore full-frame slider range when returning from a scene view
-                self._preview.restore_full_slider(len(self._frames))
-                # Update frame info panel
-                fpath = self._frames[idx]
-                from PyQt6.QtGui import QImage
-                qimg = QImage(str(fpath))
-                size_str = f"{qimg.width()}×{qimg.height()}" if not qimg.isNull() else "?"
-                panel = self._properties.image_properties_panel
-                panel.set_frame_info(
-                    fpath.name, size_str, idx, len(self._frames)
-                )
-
-                # Re-enable toolbar preview if a run exists
-                if self._run_eta_frames is not None or self._run_eta_mean is not None:
-                    self._toolbar.set_preview_available(True)
-
-                # Update annotation state
-                self._preview.clear_overlays()
-                if self._session.has_project:
-                    ann = self._session.annotation
-
-                    # ROI
-                    roi = ann.roi
-                    if not roi.is_empty:
-                        self._preview.show_roi(int(roi.y), int(roi.x), int(roi.height), int(roi.width))
-                        panel.set_roi(int(roi.x), int(roi.y), int(roi.width), int(roi.height))
-                    else:
-                        panel.set_roi(0, 0, 0, 0)
-
-                    # Dilate value
-                    panel._dilate_spin.blockSignals(True)
-                    panel._dilate_spin.setValue(ann.dilate_cells)
-                    panel._dilate_spin.blockSignals(False)
-                    dilate_px = ann.dilate_cells * ann.cell_mm * 7.27  # rough estimation
-
-                    # Mask (per frame)
-                    if fpath.name in ann.frame_polygons:
-                        polys = ann.frame_polygons[fpath.name]
-                        if polys and polys[0].vertices:
-                            self._preview.show_mask(polys[0].vertices, dilate_px=dilate_px)
-                            panel.set_mask_status(f"{len(polys[0].vertices)} pts")
-                        else:
-                            panel.set_mask_status("Not set")
-                    else:
-                        panel.set_mask_status("Not set")
-
-                # Re-apply η overlay according to current toolbar mode.
-                # MUST come after annotation setup so η renders on top.
-                self._reapply_run_eta()
-
-    def _handle_images(self, stack, ctx: dict) -> None:
-        """Show welcome or thumbnail grid (TODO: Phase 5)."""
-        stack.setCurrentIndex(0)
-        self._preview.restore_full_slider(len(self._frames))
-        if self._run_eta_frames is not None or self._run_eta_mean is not None:
-            self._toolbar.set_preview_available(True)
-
-    def _handle_scene_item(self, stack, ctx: dict) -> None:
-        """Show scene view for selected Scene (routes by SceneType)."""
-        from openfcd.gui.panels.sim_tree import ROLE_DATA
-        self._toolbar.set_preview_available(False)
-
-        item = self._sim_tree.currentItem()
-        if item is None:
-            stack.setCurrentIndex(0)
-            return
-
-        scene_id: str | None = item.data(0, ROLE_DATA)
-        if not scene_id or not self._session.has_project:
-            stack.setCurrentIndex(0)
-            return
-
-        # Save previous scene slider pos
-        if self._current_scene_id and self._current_scene_id != scene_id:
-            current_slider = self._scene_container.current_slider_value()
-            if current_slider is not None:
-                self._scene_slider_pos[self._current_scene_id] = current_slider
-
-        self._current_scene_id = scene_id
-
-        spec = next((s for s in self._session.scenes if s.id == scene_id), None)
-        self._scene_container.show_scene(
-            spec,
-            self._session.project_path,
-            self._scene_slider_pos.get(scene_id),
-        )
-        if spec is not None:
-            self._sync_viz_panel(spec)
-        stack.setCurrentWidget(self._scene_container)
-
+    # Scene and frame signal handlers
     def _on_preview_changed(self, on: bool) -> None:
-        """Toolbar Preview ON/OFF toggled — re-apply eta overlay."""
+        """Re-apply the η overlay after the toolbar Preview toggle changes."""
         self._reapply_run_eta()
         self._status_bar.set_items(["Ready", "Preview: ON" if on else "Preview: OFF"])
 
     def _on_overlap_changed(self, on: bool) -> None:
-        """Toolbar Overlap checkbox changed — re-apply eta overlay."""
+        """Re-apply the η overlay after the Overlap checkbox changes."""
         self._reapply_run_eta()
 
     def _on_colorbar_changed(self, on: bool) -> None:
-        """Toolbar Colorbar checkbox changed — re-apply eta overlay."""
+        """Re-apply the η overlay after the Colorbar checkbox changes."""
         self._reapply_run_eta()
 
     def _on_pixel_hover(self, row: int, col: int, value: int) -> None:
-        """Update status bar with pixel coordinates."""
+        if self._run_ctrl.is_running or self._frame_runner.is_running:
+            return  # keep the progress message
         base = ["Ready"]
         if self._frames:
             base.append(f"{len(self._frames)} frames")
@@ -676,13 +561,28 @@ class MainWindow(QMainWindow):
         self._status_bar.set_items(base)
 
     def _on_slider_frame_changed(self, index: int) -> None:
-        """Frame slider changed — show that frame's source image and (after Run)
-        re-apply the η overlay for that frame (or eta_mean if preview is off)."""
+        """Show the source image of a frame and its η overlay, if available."""
         if 0 <= index < len(self._frames):
             self._current_frame_idx = index
-            self._preview.set_image(self._frames[index])
-            # set_image wipes the scene → re-apply η overlay from run results
-            self._reapply_run_eta()
+            # Tests may call this on a MainWindow created without __init__.
+            # getattr on such a QObject raises inside Qt before the default
+            # applies; reading __dict__ is safe.
+            flow = self.__dict__.get("_auto_mask_flow")
+            if flow is not None:
+                flow.set_current_frame(self._frames[index].name)
+            self._selected_reference_path = None
+            loaded_now = self._preview.set_image_async(self._frames[index])
+            self._prefetch_neighbor_frames(index)
+            if loaded_now:
+                self._refresh_current_annotation_overlay()
+                # A cache hit displays immediately, so re-apply η now.
+                self._reapply_run_eta()
+
+    def _prefetch_neighbor_frames(self, index: int) -> None:
+        """Warm the preview cache for likely next/previous frame navigation."""
+        paths = [self._frames[i] for i in (index - 1, index + 1) if 0 <= i < len(self._frames)]
+        if paths and hasattr(self._preview, "prefetch_images"):
+            self._preview.prefetch_images(paths)
 
     def _on_disable_frame(self, idx: int) -> None:
         self._on_disable_frames([idx])
@@ -701,6 +601,15 @@ class MainWindow(QMainWindow):
             current.update(int(i) for i in idxs)
             proj.data.disabled_frame_indices = sorted(current)
             self._session.mark_dirty()
+            self._session.save()
+            self._auto_mask_flow.set_disabled_indices(proj.data.disabled_frame_indices)
+            self._status_bar.set_items(
+                [
+                    "Frames disabled",
+                    f"{len(set(int(i) for i in idxs))} selected; "
+                    f"{len(proj.data.disabled_frame_indices)} excluded from FCD",
+                ]
+            )
 
     def _on_enable_frames(self, idxs: list[int]) -> None:
         if not idxs:
@@ -714,178 +623,243 @@ class MainWindow(QMainWindow):
                 i for i in proj.data.disabled_frame_indices if i not in drop
             ]
             self._session.mark_dirty()
+            self._session.save()
+            self._auto_mask_flow.set_disabled_indices(proj.data.disabled_frame_indices)
+            self._status_bar.set_items(
+                [
+                    "Frames enabled",
+                    f"{len(drop)} selected; "
+                    f"{len(proj.data.disabled_frame_indices)} remain excluded",
+                ]
+            )
 
     def _on_set_reference(self, idx: int) -> None:
-        """Set frame as reference. The reference frame is auto-disabled so it
-        does not participate in run/compute (it has zero deformation by
-        construction)."""
+        """Set a frame as the reference and exclude it from computation.
+
+        The reference frame has zero deformation by construction.
+        """
         if not self._session.has_project or idx < 0:
             return
         proj = self._session.project
         if proj and 0 <= idx < len(self._frames):
-            proj.reference.mode = "use_existing"
-            proj.reference.source = self._frames[idx].name
+            self._set_reference_source("use_existing", self._frames[idx].name)
             self._sim_tree.update_ref_mark(idx)
-            self._session.invalidate_reference_cache()
-            self._session.mark_dirty()
-            # Auto-disable the chosen reference frame.
             if idx not in proj.data.disabled_frame_indices:
                 self._on_disable_frames([idx])
 
-    def _on_compute_frames(self, idxs: list[int]) -> None:
-        """Queue a batch of single-frame computes, skipping disabled frames."""
-        if not idxs:
+    def _set_reference_source(self, mode: str, source: str) -> None:
+        """Use the image ``source`` as the reference in place of any active candidate."""
+        reference = self._session.project.reference
+        reference.mode = mode
+        reference.source = source
+        reference.active_id = ""
+        for candidate in reference.candidates:
+            if candidate.get("status") == "active":
+                candidate["status"] = "reviewed"
+        self._session.invalidate_reference_cache()
+        self._session.mark_dirty()
+
+    def _on_set_reference_path(self, path: str) -> None:
+        """Use an image in the project folder as the reference without adding a frame.
+
+        A reference candidate must have been approved first.
+        """
+        if not self._session.has_project or not self._session.project_path:
+            return
+        candidate = Path(path)
+        try:
+            candidate.relative_to(self._session.project_path)
+        except ValueError:
+            return
+        if not candidate.is_file():
             return
         proj = self._session.project
-        disabled = set(proj.data.disabled_frame_indices) if proj else set()
-        queue = [int(i) for i in idxs if int(i) not in disabled]
-        skipped = len(idxs) - len(queue)
-        if skipped:
-            self._status_bar.set_items(
-                [f"Skipped {skipped} disabled frame(s)"]
-            )
-        if not queue:
+        if proj is None:
             return
-        self._compute_queue = list(queue)
+        candidate_id = ""
+        for item in list(getattr(proj.reference, "candidates", []) or []):
+            artifacts = item.get("artifacts", {})
+            for rel in (artifacts.get("preview"), artifacts.get("array")):
+                if rel and (self._session.project_path / str(rel)).resolve() == candidate.resolve():
+                    candidate_id = str(item.get("id", ""))
+                    break
+            if candidate_id:
+                break
+        if candidate_id:
+            from openfcd.core.reference_candidates import activate_candidate
+
+            try:
+                activate_candidate(proj, candidate_id)
+            except ValueError as err:
+                QMessageBox.warning(self, "Reference Candidate Not Approved", str(err))
+                return
+            self._session.invalidate_reference_cache()
+            self._session.mark_dirty()
+        else:
+            self._set_reference_source("use_existing", candidate.name)
+        self._sim_tree.update_reference_path_mark(str(candidate))
+
+    def _on_approve_reference_candidate(self, candidate_id: str) -> None:
+        """Ask for approval of a reference candidate, then record it and save the project."""
+        if (
+            not self._session.has_project
+            or not self._session.project_path
+            or not self._session.project
+        ):
+            return
+        candidate = next(
+            (
+                item
+                for item in self._session.project.reference.candidates
+                if item.get("id") == candidate_id
+            ),
+            None,
+        )
+        if candidate is None:
+            QMessageBox.warning(self, "Reference Candidate", f"Unknown candidate: {candidate_id}")
+            return
+        compatibility = str(candidate.get("compatibility", {}).get("status") or "not assessed")
+        answer = QMessageBox.question(
+            self,
+            "Approve Reference Candidate",
+            (
+                f"Allow '{candidate_id}' to be used as the reference?\n\n"
+                f"Compatibility: {compatibility}\n"
+                "The approval is saved in the project. Compatibility warnings remain visible."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        from openfcd.core.reference_candidates import approve_candidate
+
+        approve_candidate(candidate)
+        self._session.mark_dirty()
+        self._session.save()
+        self._show_project()
+        self._status_bar.set_items(["Ready", f"Reference candidate approved: {candidate_id}"])
+
+    def _on_set_reference_selected(self) -> None:
+        if self._selected_reference_path is not None:
+            self._on_set_reference_path(str(self._selected_reference_path))
+        else:
+            self._on_set_reference(self._current_frame_idx)
+
+    def _on_compute_frames(self, idxs: list[int]) -> None:
+        """Compute the given frames one after another, skipping disabled ones."""
+        if not idxs or not self._can_compute():
+            return
+        proj = self._session.project
+        disabled = set(proj.data.disabled_frame_indices)
+        self._compute_queue = [int(i) for i in idxs if int(i) not in disabled]
+        skipped = len(idxs) - len(self._compute_queue)
+        if skipped:
+            self._status_bar.set_items([f"Skipped {skipped} disabled frame(s)"])
         self._drain_compute_queue()
 
     def _drain_compute_queue(self) -> None:
-        if not getattr(self, "_compute_queue", None):
-            return
-        if getattr(self, "_single_frame_worker", None) is not None:
-            return
-        next_idx = self._compute_queue.pop(0)
-        self._on_compute_frame(next_idx)
+        if self._compute_queue and not self._frame_runner.is_running:
+            self._on_compute_frame(self._compute_queue.pop(0))
+
+    def _can_compute(self) -> bool:
+        """Return whether a computation can start now; tell the user if it cannot."""
+        if not self._session.has_project:
+            QMessageBox.information(self, "No Project", "Create or open a project first.")
+            return False
+        if self._auto_mask_flow.is_running:
+            QMessageBox.information(
+                self, "Auto Mask Running", "Finish or cancel Auto Mask before you compute."
+            )
+            return False
+        if self._run_ctrl.is_running:
+            QMessageBox.information(
+                self, "Run in Progress", "Wait for the run to finish or cancel it first."
+            )
+            return False
+        if not self._session.project.reference.source:
+            QMessageBox.warning(
+                self,
+                "Reference Required",
+                "Right-click an image in the project tree and choose Set as Reference.",
+            )
+            return False
+        return True
 
     def _on_compute_frame(self, idx: int) -> None:
         """Compute a single frame in a background thread and show the result."""
-        if not self._session.has_project:
+        if self._frame_runner.is_running:
+            self._status_bar.set_items(["Running", "Another frame is still being computed"])
+            return
+        if not 0 <= idx < len(self._frames) or not self._can_compute():
+            self._compute_queue.clear()
             return
         proj = self._session.project
-        if proj and not proj.reference.source:
-            QMessageBox.warning(
-                self, "Reference Required",
-                "请先指定参考帧。\nNo reference frame set."
-            )
-            return
-        if idx < 0 or idx >= len(self._frames):
-            return
-        # Disabled frames must not participate in compute.
-        if proj and idx in set(proj.data.disabled_frame_indices):
-            self._status_bar.set_items(
-                [f"Frame {idx + 1} is disabled — skipped"]
-            )
+        if idx in proj.data.disabled_frame_indices:
+            self._status_bar.set_items([f"Frame {idx + 1} is disabled and was skipped"])
+            self._drain_compute_queue()
             return
 
-        # Reflect "running" state immediately so the user gets instant feedback,
-        # before any blocking sync/validation runs.
-        self._toolbar.set_running(True)
-        self._status_bar.set_items(["Running", f"Preparing frame {idx + 1}…"])
-        self._status_bar.show_progress(0, 100)
-
-        # Sync ComputePanel params before running. These are cheap UI reads.
         self._sync_compute_panel_to_project()
         if not self._ensure_optical_config_ready(interactive=True):
-            self._toolbar.set_running(False)
-            self._status_bar.hide_progress()
+            self._compute_queue.clear()
             return
 
-        frame_path = self._frames[idx]
+        self._toolbar.set_running(True)
         self._status_bar.set_items(["Running", f"Computing frame {idx + 1}…"])
-
-        worker = _SingleFrameWorker(
-            project=proj,
+        self._status_bar.show_progress(0, 100)
+        self._frame_runner.start_compute(
+            frame_index=idx,
+            project=proj.model_copy(deep=True),  # the worker may modify it
             project_dir=self._session.project_path,
-            frame_path=frame_path,
+            frame_path=self._frames[idx],
             annotation=self._session.annotation,
             cached_reference=self._session.get_cached_reference(),
+            reference_key=self._session.reference_key(),
         )
-        self._single_frame_worker = worker
-        worker.frame_done.connect(self._on_single_frame_done)
-        worker.frame_failed.connect(self._on_single_frame_failed)
-        worker.frame_progress.connect(self._on_single_frame_progress)
-        worker.reference_resolved.connect(self._session.cache_reference)
-        worker.finished.connect(self._on_single_frame_finished)
-        worker.start()
 
-    def _on_single_frame_finished(self) -> None:
-        self._single_frame_worker = None
-        # Continue any pending batch compute queue.
-        self._drain_compute_queue()
-
-    def _check_carrier_scale(self, proj, frame_path) -> str | None:
-        """Return a warning string if ref/def carrier period mismatch >10%, else None."""
-        try:
-            from openfcd.pipeline.compute import load_gray
-            from openfcd.core.flatfield import flatfield_normalize
-            from openfcd.core.fcd import calculate_carriers
-            from openfcd.core.registration import _mean_carrier_period_px
-            from openfcd.cli.cmd_run import _resolve_reference
-
-            ref_img = _resolve_reference(proj, self._session.project_path)
-            def_img = load_gray(frame_path)
-            h, w = ref_img.shape
-            sigma = float(np.clip(max(h, w) * 0.06, 100.0, 2000.0))
-            ref_ff = flatfield_normalize(ref_img, sigma=sigma)
-            def_ff = flatfield_normalize(def_img, sigma=sigma, bg_src=ref_img)
-            c_ref = calculate_carriers(ref_ff - ref_ff.mean())
-            c_def = calculate_carriers(def_ff - def_ff.mean())
-            p_ref = _mean_carrier_period_px(c_ref)
-            p_def = _mean_carrier_period_px(c_def)
-            deviation = abs(p_def / p_ref - 1.0) if p_ref > 0 else 0.0
-            if deviation >= 0.10:
-                return (
-                    f"Carrier period mismatch: reference={p_ref:.0f} px, "
-                    f"frame={p_def:.0f} px ({deviation*100:.0f}% difference).\n"
-                    "This often indicates a camera zoom change between sessions."
-                )
-        except Exception:
-            pass
-        return None
-
-    def _on_single_frame_done(self, eta_overlay, eta_mm) -> None:
-        """Single frame computation finished — store result and display."""
+    def _on_single_frame_done(self, idx: int, eta_mm) -> None:
+        """Cache the η (mm) of frame ``idx`` and show it if that frame is selected."""
         self._toolbar.set_running(False)
         self._status_bar.hide_progress()
-        import numpy as np
-        vmin = float(np.nanpercentile(eta_mm, 2)) if not np.all(np.isnan(eta_mm)) else -0.35
-        vmax = float(np.nanpercentile(eta_mm, 98)) if not np.all(np.isnan(eta_mm)) else 0.35
-        self._status_bar.set_items(["Done", f"η ∈ [{vmin:.3f}, {vmax:.3f}] mm"])
+        self._frame_eta_cache[idx] = eta_mm
+        label = f"Frame {idx + 1}"
+        if np.isnan(eta_mm).all():
+            self._status_bar.set_items(["Done", label, "No valid η values"])
+        else:
+            low, high = np.nanpercentile(eta_mm, [2, 98])
+            self._status_bar.set_items(["Done", label, f"η ∈ [{low:.3f}, {high:.3f}] mm"])
 
-        # Store in unified cache so frame navigation can re-show this η.
-        self._frame_eta_cache[self._current_frame_idx] = eta_overlay
-
-        # Activate toolbar if not already done.
         self._toolbar.set_preview_available(True)
         if not self._toolbar.preview_on():
             self._toolbar.set_preview_on(True)
-
-        self._center_stack.setCurrentWidget(self._preview)
-        self._reapply_run_eta()
+        if idx == self._current_frame_idx:
+            self._center_stack.setCurrentWidget(self._preview)
+            self._reapply_run_eta()
 
     def _on_single_frame_failed(self, error: str) -> None:
-        """Single frame computation failed."""
         self._toolbar.set_running(False)
         self._status_bar.hide_progress()
         if "cancel" in error.lower():
-            self._status_bar.set_items(["Cancelled", "Single frame"])
+            self._status_bar.set_items(["Cancelled", "Frame computation"])
             return
+        # The dialog runs an event loop, in which the next frame would start.
+        self._compute_queue.clear()
         self._status_bar.set_items(["Failed", error[:80]])
-        QMessageBox.warning(self, "Compute Failed", f"单帧计算失败:\n{error}")
+        QMessageBox.warning(self, "Compute Failed", f"The frame could not be computed.\n\n{error}")
 
     def _on_single_frame_progress(self, pct: int, label: str) -> None:
-        """Forward single-frame stage progress to status bar."""
         self._status_bar.set_progress(pct)
         self._status_bar.set_items(["Running", label, f"{pct}%"])
 
     def _sync_compute_panel_to_project(self) -> None:
-        """Sync ComputePanel UI values → ProjectModel before any run."""
+        """Copy the Compute panel values into the project before computing."""
         if not self._session.has_project:
             return
         panel = self._properties.compute_panel
         proj = self._session.project
 
-        # Checker cell side length (legacy project key: pattern_period_mm)
+        # Checker cell side length, stored under the key pattern_period_mm.
         try:
             val = float(panel._period_mm.text())
             if val > 0:
@@ -893,31 +867,26 @@ class MainWindow(QMainWindow):
         except ValueError:
             pass
 
-        # Flatfield sigma
         try:
             proj.process.flatfield_sigma = float(panel._flatfield.text())
         except ValueError:
             pass
 
-        # Taper alpha
         try:
             proj.process.taper.alpha = float(panel._taper_alpha.text())
         except ValueError:
             pass
 
-        # Edge NaN mm
         try:
             proj.process.edge_nan_mm = float(panel._edge_nan.text())
         except ValueError:
             pass
 
-        # Detrend — validate against schema
         detrend = panel._detrend.currentText()
         VALID_DETRENDS = {"plane", "none"}
         if detrend in VALID_DETRENDS:
             proj.process.detrend = detrend
 
-        # Optical preset — validate against schema
         preset = panel._preset.currentText()
         glass_thickness_mm = None
         fluid_depth_mm = None
@@ -940,10 +909,15 @@ class MainWindow(QMainWindow):
             fluid_depth_mm=fluid_depth_mm,
         )
 
+        # The image panel edits the same two values.
+        img_panel = self._properties.image_properties_panel
+        img_panel.set_taper_alpha(proj.process.taper.alpha)
+        img_panel.set_edge_nan_mm(proj.process.edge_nan_mm)
+
         self._session.mark_dirty()
 
     def _populate_compute_panel_from_project(self) -> None:
-        """Refresh ComputePanel UI from the current project config."""
+        """Refresh the Compute panel and the image tuning fields from the project."""
         if not self._session.has_project:
             return
 
@@ -961,16 +935,16 @@ class MainWindow(QMainWindow):
         elif stack.preset == "immersed_pattern" and layers:
             fluid_mm = layers[-1].thickness_mm
         elif stack.preset == "custom":
-            glass_mm = next((layer.thickness_mm for layer in layers if layer.medium == "glass"), 0.0)
+            glass_mm = next(
+                (layer.thickness_mm for layer in layers if layer.medium == "glass"), 0.0
+            )
             fluid_mm = layers[-1].thickness_mm if layers else 0.0
         panel._glass_mm.setText(f"{glass_mm:g}")
         panel._fluid_mm.setText(f"{fluid_mm:g}")
         panel._flatfield.setText(f"{proj.process.flatfield_sigma:g}")
         panel._taper_alpha.setText(f"{proj.process.taper.alpha:g}")
         panel._edge_nan.setText(f"{proj.process.edge_nan_mm:g}")
-        panel._workers.setText(
-            "auto" if proj.run.workers is None else str(proj.run.workers)
-        )
+        panel._workers.setText("auto" if proj.run.workers is None else str(proj.run.workers))
 
         preset_idx = panel._preset.findText(proj.geometry.optical_stack.preset)
         if preset_idx >= 0:
@@ -980,7 +954,6 @@ class MainWindow(QMainWindow):
         if detrend_idx >= 0:
             panel._detrend.setCurrentIndex(detrend_idx)
 
-        # Sync Image panel's Compute Tuning fields with project config
         img_panel = self._properties.image_properties_panel
         img_panel.set_highpass_sigma(float(getattr(proj.process, "highpass_sigma_px", 0.0)))
         img_panel.set_taper_alpha(float(proj.process.taper.alpha))
@@ -990,7 +963,7 @@ class MainWindow(QMainWindow):
         )
 
     def _ensure_optical_config_ready(self, *, interactive: bool) -> bool:
-        """Repair legacy preset-backed stacks and reject empty custom stacks."""
+        """Repair empty preset-backed stacks and reject empty custom stacks."""
         if not self._session.has_project:
             return False
 
@@ -1006,13 +979,13 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "Optical Stack Incomplete",
-                    "当前项目使用 custom optical stack，但没有配置任何 layers。\n"
-                    "Please configure at least one optical layer before computing.",
+                    "The custom optical stack has no layers. "
+                    "Configure at least one layer before you compute.",
                 )
             return False
         return True
 
-    # ── Theme ───────────────────────────────────────────────────────
+    # Theme
     def _apply_theme(self) -> None:
         t = tokens
         t.apply_qt_palette()
@@ -1060,22 +1033,39 @@ class MainWindow(QMainWindow):
                 background-color: {t.SELECTION_BG};
                 color: {t.TEXT_PRIMARY};
             }}
+            QSlider {{
+                background: transparent;
+            }}
+            QSlider::groove:horizontal {{
+                background: {t.BORDER_SUBTLE};
+                height: 4px;
+                border-radius: 2px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: {t.ACCENT_CLAY};
+                border-radius: 2px;
+            }}
+            QSlider::handle:horizontal {{
+                background: {t.ACCENT_CLAY};
+                width: 12px;
+                height: 12px;
+                margin: -4px 0;
+                border-radius: 6px;
+            }}
             QSplitter::handle {{
                 background: {t.BORDER_SUBTLE};
                 width: 1px;
             }}
         """)
-        # Refresh welcome label color
         if hasattr(self, "_welcome"):
-            self._welcome.setStyleSheet(
-                f"color: {t.TEXT_MUTED}; font-size: 14px; padding: 40px;"
-            )
+            self._welcome.setStyleSheet(f"color: {t.TEXT_MUTED}; font-size: 14px; padding: 40px;")
 
-    # ── Geometry helpers ────────────────────────────────────────────
+    # Window geometry
     def _apply_initial_geometry(self) -> None:
-        """Restore saved geometry or size/center to 90 % of the available screen."""
+        """Restore the saved geometry, or center the window at up to 90 % of the screen."""
         from PyQt6.QtCore import QByteArray
         from PyQt6.QtGui import QGuiApplication
+
         geo = self._prefs.window_geometry
         if geo:
             ok = self.restoreGeometry(QByteArray(geo))
@@ -1085,7 +1075,7 @@ class MainWindow(QMainWindow):
                 if ws:
                     self.restoreState(QByteArray(ws))
                 return
-        # First launch or corrupt state — fit-to-screen and center.
+        # First launch or unreadable state: fit to the screen and center.
         screen = self.screen() or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry()
         target_w = min(1400, int(avail.width() * 0.9))
@@ -1099,6 +1089,7 @@ class MainWindow(QMainWindow):
     def _clamp_to_available_screen(self) -> None:
         """Ensure the window frame is fully within the current screen's available area."""
         from PyQt6.QtGui import QGuiApplication
+
         screen = self.screen() or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry()
         g = self.frameGeometry()
@@ -1121,52 +1112,68 @@ class MainWindow(QMainWindow):
         except Exception:
             pass  # never block app close on a settings-write failure
 
-    # ── Application Events ──────────────────────────────────────────
+    # Application events
     def closeEvent(self, event) -> None:
-        """Handle window close event, prompting if there are unsaved changes."""
-        if self._session.is_dirty:
-            reply = QMessageBox.question(
-                self, "Unsaved Changes",
-                "You have unsaved changes. Do you want to save before exiting?",
-                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Save
-            )
-            if reply == QMessageBox.StandardButton.Save:
+        if not self._confirm_unsaved_changes():
+            event.ignore()
+            return
+        discard_changes = self._session.is_dirty
+        # A QThread must not be destroyed while it runs.
+        self._compute_queue.clear()
+        self._frame_runner.discard()
+        self._auto_mask_flow.stop(wait_msec=3000)
+        self._frame_runner.cancel(wait_msec=3000)
+        self._scene_coord.stop_qc_summary(wait_msec=10000)
+        self._exporter.wait_for_exports(wait_msec=30000)
+        if self._run_ctrl.is_running:
+            self._run_ctrl.cancel(wait_msec=10000)
+            # The worker saved the annotation as it was when the run started.
+            if not discard_changes:
                 self._session.save()
-                self._save_window_state()
-                event.accept()
-            elif reply == QMessageBox.StandardButton.Cancel:
-                event.ignore()
-            else:
-                self._save_window_state()
-                event.accept()
-        else:
-            self._save_window_state()
-            event.accept()
+        self._save_window_state()
+        self._session.close()
+        event.accept()
+
+    def _confirm_unsaved_changes(self) -> bool:
+        """Offer to save unsaved changes; return False if the project must stay open."""
+        if not self._session.is_dirty:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Unsaved Changes",
+            "The project has unsaved changes. Save them before closing it?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Save:
+            return self._on_save()
+        return reply != QMessageBox.StandardButton.Cancel
+
+    def _on_save(self) -> bool:
+        """Save the project; tell the user and return False if that fails."""
+        try:
+            self._session.save()
+        except OSError as err:
+            QMessageBox.warning(self, "Save Failed", f"The project could not be saved.\n\n{err}")
+            return False
+        return True
+
+    def _can_leave_project(self) -> bool:
+        """Return whether another project may replace the current one."""
+        if self._run_ctrl.is_running:
+            QMessageBox.warning(
+                self, "Run in Progress", "Wait for the run to finish or cancel it first."
+            )
+            return False
+        return self._confirm_unsaved_changes()
 
     def _on_menu_requested(self, menu_name: str) -> None:
-        """Handle custom menu requests from the title bar."""
-        from PyQt6.QtWidgets import QMenu
         from PyQt6.QtGui import QCursor
+        from PyQt6.QtWidgets import QMenu
 
         menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background-color: {tokens.BG_TERTIARY};
-                color: {tokens.TEXT_PRIMARY};
-                border: 1px solid {tokens.BORDER_SUBTLE};
-                padding: 4px;
-            }}
-            QMenu::item {{
-                background: transparent;
-                color: {tokens.TEXT_PRIMARY};
-                padding: 5px 22px;
-            }}
-            QMenu::item:selected {{
-                background-color: {tokens.SELECTION_BG};
-                color: {tokens.TEXT_PRIMARY};
-            }}
-        """)
 
         builders = {
             "File": self._build_file_menu,
@@ -1186,136 +1193,212 @@ class MainWindow(QMainWindow):
 
         menu.exec(QCursor.pos())
 
-    # ── menu builders ────────────────────────────────────────────────
-    def _export_current_view_png(self) -> None:
-        """Export the currently visible central widget as PNG."""
-        from PyQt6.QtWidgets import QFileDialog
-        import datetime
-        project_name = (
-            self._session.project_path.name.replace(".ofcd", "")
-            if self._session.project_path else "openfcd"
-        )
-        scene_name = "view"
-        if self._current_scene_id:
-            for spec in self._session.scenes:
-                if spec.id == self._current_scene_id:
-                    scene_name = spec.name.replace(" ", "_")
-                    break
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_name = f"{project_name}_{scene_name}_{ts}.png"
-        start_dir = self._prefs.last_export_dir or self._prefs.last_project_dir or str(Path.home())
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export PNG", str(Path(start_dir) / default_name), "PNG files (*.png)"
-        )
-        if not path:
-            return
-        self._prefs.last_export_dir = str(Path(path).parent)
-        current = self._center_stack.currentWidget()
-        if current is None:
-            return
-        pixmap = current.grab()
-        if pixmap.save(path, "PNG"):
-            self._status_bar.set_items(["Exported", Path(path).name])
-        else:
-            QMessageBox.warning(self, "Export Failed", f"Could not save PNG to:\n{path}")
-
-    def _export_current_scene_rendered(self, fmt: str = "png") -> None:
-        """Export the selected scene through the registered renderer."""
-        spec = self._current_scene_spec()
-        if spec is None or not self._session.project_path:
-            self._export_current_view_png()
-            return
-        figure_id = self._figure_id_for_scene(spec)
-        if figure_id is None:
-            QMessageBox.warning(self, "Export Failed", "No renderer for this scene type.")
-            return
-
-        default_name = f"{spec.name.replace(' ', '_')}.{fmt}"
-        start_dir = self._prefs.last_export_dir or self._prefs.last_project_dir or str(Path.home())
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            f"Export {fmt.upper()}",
-            str(Path(start_dir) / default_name),
-            f"{fmt.upper()} files (*.{fmt})",
-        )
-        if not path:
-            return
-        self._prefs.last_export_dir = str(Path(path).parent)
-        try:
-            import importlib
-            from types import SimpleNamespace
-            from openfcd.core.figures import RENDERERS
-            from openfcd.io.result import HDF5ResultStore
-
-            importlib.import_module("openfcd.gui.renderers")  # registers built-in renderers
-            run_id = spec.run_id
-            if run_id is None:
-                runs_dir = self._session.project_path / "runs"
-                dirs = sorted(d.name for d in runs_dir.iterdir() if d.is_dir()) if runs_dir.exists() else []
-                run_id = dirs[-1] if dirs else None
-            if run_id is None:
-                raise RuntimeError("No run available for this scene")
-            results_path = self._session.project_path / "runs" / run_id / "results.h5"
-            renderer = RENDERERS[figure_id]
-            with HDF5ResultStore.open(results_path, "r") as results:
-                batches = results.list_batches()
-                if not batches:
-                    raise RuntimeError("No batches in results.h5")
-                viz_params = dict(spec.viz_params or {})
-                if hasattr(self._scene_container, "export_context"):
-                    viz_params.update(self._scene_container.export_context())
-                viz_params["layout_mode"] = "export"
-                viz = SimpleNamespace(**viz_params)
-                fig = renderer.render(results, batches[0], viz)
-                fig.savefig(path, dpi=getattr(viz, "dpi", 150), bbox_inches="tight")
-            self._status_bar.set_items(["Exported", Path(path).name])
-            self._persist_scene(spec)
-            self._center_stack.setCurrentWidget(self._scene_container)
-        except Exception as exc:
-            QMessageBox.warning(self, "Export Failed", str(exc))
-
-    def _on_export_scene_png(self, scene_id: str) -> None:
-        self._current_scene_id = scene_id
-        spec = self._current_scene_spec()
-        if spec is not None and self._session.project_path:
-            self._scene_container.show_scene(
-                spec,
-                self._session.project_path,
-                self._scene_slider_pos.get(scene_id),
-            )
-            self._center_stack.setCurrentWidget(self._scene_container)
-            self._sync_viz_panel(spec)
-        self._export_current_scene_rendered("png")
-
+    # Menu builders
     def _build_file_menu(self, menu) -> None:
         menu.addAction("New Project...", self._on_new)
         menu.addAction("Open Project...", self._on_open)
         recent_menu = menu.addMenu("Recent Projects")
         self._populate_recent_projects_menu(recent_menu)
         menu.addSeparator()
-        save_act = menu.addAction("Save", self._session.save)
+        save_act = menu.addAction("Save", self._on_save)
         save_act.setEnabled(self._session.has_project)
         reimport_act = menu.addAction("Re-import Frames...", self._on_reimport_frames)
         reimport_act.setEnabled(self._session.has_project)
-        export_act = menu.addAction("Export Current View as PNG…", self._export_current_view_png)
+        ref_menu = menu.addMenu("References")
+        import_ref = ref_menu.addAction("Import Single Image…", self._on_import_single_reference)
+        import_ref.setEnabled(self._session.has_project)
+        build_ref = ref_menu.addAction(
+            "Build Full-sequence Candidate", self._on_build_full_sequence_reference
+        )
+        build_ref.setEnabled(self._session.has_project)
+        assess_ref = ref_menu.addAction("Assess Active Reference", self._on_assess_active_reference)
+        assess_ref.setEnabled(self._session.has_project)
+        export_act = menu.addAction(
+            "Export Current View as PNG…", self._exporter.export_current_view_png
+        )
         export_act.setEnabled(self._center_stack.currentIndex() > 0)
         menu.addSeparator()
         menu.addAction("Exit", self.close)
 
     def _on_reimport_frames(self) -> None:
-        """Re-open ImagePickerDialog to re-import frames (escape hatch)."""
-        if self._run_ctrl.is_running:
+        """Scan the frame folder again and offer the frame selection."""
+        if self._run_ctrl.is_running or self._frame_runner.is_running:
             QMessageBox.warning(
-                self, "Run in Progress",
-                "Cannot re-import frames while a run is active.",
+                self,
+                "Computation in Progress",
+                "Wait for the computation to finish or cancel it before you re-import frames.",
             )
             return
-        if not self._session.has_project or not self._session.project_path:
+        if self._session.has_project:
+            self._show_project(select_frames=True)
+
+    def _on_import_single_reference(self) -> None:
+        if (
+            not self._session.has_project
+            or not self._session.project_path
+            or not self._session.project
+        ):
             return
-        proj = self._session.project
-        if proj:
-            proj.reference.source = ""
-        self._on_session_opened(str(self._session.project_path))
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Import Reference Image", "", "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp)"
+        )
+        if not filename:
+            return
+        from openfcd.core.reference_candidates import register_candidate, write_candidate
+        from openfcd.pipeline.compute import load_gray
+
+        candidate_id, ok = QInputDialog.getText(
+            self,
+            "Reference Candidate",
+            "Candidate ID:",
+            text=f"import-{datetime.now(UTC):%Y%m%d-%H%M%S}",
+        )
+        if not ok or not candidate_id.strip():
+            return
+        path = Path(filename)
+        try:
+            candidate = write_candidate(
+                self._session.project_path,
+                candidate_id=candidate_id.strip(),
+                label=path.name,
+                kind="single",
+                array=load_gray(path),
+                mask=None,
+                graph={"nodes": [{"kind": "single_import", "source": str(path)}]},
+            )
+            register_candidate(self._session.project, candidate)
+            self._session.save()
+            self._show_project()
+        except Exception as err:
+            QMessageBox.critical(self, "Import Reference", str(err))
+
+    def _on_build_full_sequence_reference(self) -> None:
+        if (
+            not self._session.has_project
+            or not self._session.project_path
+            or not self._session.project
+        ):
+            return
+        from openfcd.core.reference_candidates import (
+            build_masked_mean,
+            frames_missing_body_masks,
+            register_candidate,
+            write_candidate,
+        )
+
+        project = self._session.project
+        candidate_id = f"{project.name}-full-sequence-{datetime.now(UTC):%Y%m%d-%H%M%S}"
+        disabled = set(project.data.disabled_frame_indices)
+        frames = [path for i, path in enumerate(self._frames) if i not in disabled]
+        if not frames:
+            QMessageBox.warning(self, "Build Reference", "The project has no enabled frames.")
+            return
+        missing_masks = frames_missing_body_masks(frames, self._session.annotation)
+        if missing_masks:
+            preview = ", ".join(path.name for path in missing_masks[:3])
+            QMessageBox.warning(
+                self,
+                "Body Masks Required",
+                (
+                    f"Only {len(frames) - len(missing_masks)} of {len(frames)} enabled frames "
+                    "have a saved body mask.\n\n"
+                    "Run Auto Mask and accept the result, then build the candidate.\n"
+                    f"Frames without a mask: {preview}"
+                ),
+            )
+            return
+        progress = QProgressDialog(
+            f"Building full-sequence reference candidate: 0 / {len(frames)} frames",
+            None,
+            0,
+            len(frames),
+            self,
+        )
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.show()
+        QApplication.processEvents()
+
+        def report_progress(done: int, total: int) -> None:
+            progress.setMaximum(total)
+            progress.setValue(done)
+            progress.setLabelText(
+                f"Building full-sequence reference candidate: {done} / {total} frames"
+            )
+            QApplication.processEvents()
+
+        try:
+            scale = project_scale(project, self._session.project_path)
+            pad = body_padding_px(self._session.annotation, scale)
+            array, coverage, build = build_masked_mean(
+                frames,
+                self._session.annotation,
+                pad_px=pad,
+                progress=report_progress,
+            )
+            graph = {
+                "nodes": [
+                    {"kind": "sources", "selection": "all", "count": len(frames)},
+                    {"kind": "per_frame_masks", "pad_px": pad},
+                    {"kind": "masked_stream_mean", **build},
+                    {
+                        "kind": "edge_residual_occluders",
+                        "frames": build.get("edge_occluder_frames", 0),
+                        "fraction": build.get("edge_occluder_fraction", 0.0),
+                    },
+                    {
+                        "kind": "carrier_envelope_reconstruction",
+                        "coverage_fraction": build["coverage_fraction"],
+                    },
+                ]
+            }
+            candidate = write_candidate(
+                self._session.project_path,
+                candidate_id=candidate_id,
+                label=f"full sequence masked mean ({len(frames)} frames)",
+                kind="masked_mean_reconstructed",
+                array=array,
+                mask=coverage,
+                graph=graph,
+            )
+            register_candidate(self._session.project, candidate)
+            self._session.save()
+            self._show_project()
+        except Exception as err:
+            QMessageBox.critical(self, "Build Reference", str(err))
+        finally:
+            progress.close()
+
+    def _on_assess_active_reference(self) -> None:
+        if (
+            not self._session.has_project
+            or not self._session.project_path
+            or not self._session.project
+        ):
+            return
+        from openfcd.core.reference_candidates import assess_candidate
+
+        active_id = str(self._session.project.reference.active_id or "")
+        candidate = next(
+            (
+                item
+                for item in self._session.project.reference.candidates
+                if item.get("id") == active_id
+            ),
+            None,
+        )
+        if candidate is None:
+            QMessageBox.information(
+                self,
+                "Assess Reference",
+                "The active reference is not a candidate. Import or build a candidate first.",
+            )
+            return
+        try:
+            report = assess_candidate(self._session.project_path, candidate, [])
+            self._session.save()
+            QMessageBox.information(self, "Reference Compatibility", json.dumps(report, indent=2))
+        except Exception as err:
+            QMessageBox.critical(self, "Assess Reference", str(err))
 
     def _populate_recent_projects_menu(self, recent_menu) -> None:
         recents = self._prefs.recent_projects
@@ -1345,7 +1428,8 @@ class MainWindow(QMainWindow):
 
     def _on_reset_prefs(self) -> None:
         reply = QMessageBox.question(
-            self, "Reset UI Preferences",
+            self,
+            "Reset UI Preferences",
             "Reset all UI preferences (last directories, last parameters, recent list)?\n"
             "This does not modify any project files.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1359,50 +1443,31 @@ class MainWindow(QMainWindow):
         run_act = menu.addAction("Run All Frames", self._on_run)
         run_act.setEnabled(self._session.has_project)
         menu.addSeparator()
-        menu.addAction("Cancel", self._run_ctrl.cancel)
+        menu.addAction("Cancel", self._on_cancel)
 
     def _build_scenes_menu(self, menu) -> None:
-        menu.addAction("Show Welcome", lambda: self._center_stack.setCurrentIndex(0))
+        menu.addAction("Show Start Page", self._scene_coord.show_start_page)
         menu.addAction(
             "Show Image Preview",
             lambda: self._center_stack.setCurrentWidget(self._preview),
         )
 
-        def _show_scene_tabs() -> None:
-            self._scene_tabs.setVisible(True)
-            self._center_stack.setCurrentWidget(self._scene_tabs)
-
-        menu.addAction("Show Scene Tabs", _show_scene_tabs)
-
     def _build_tools_menu(self, menu) -> None:
         validate_act = menu.addAction(
             "Validate Optical Stack",
-            lambda: self._ensure_optical_config_ready(interactive=True),
+            self._on_validate_optical_stack,
         )
         validate_act.setEnabled(self._session.has_project)
 
         reset_act = menu.addAction(
-            "Reset Compute Defaults",
+            "Revert Compute Settings",
             self._populate_compute_panel_from_project,
         )
         reset_act.setEnabled(self._session.has_project)
 
-        menu.addSeparator()
-        fast_act = menu.addAction("Fast Compute (use all CPU cores)")
-        fast_act.setCheckable(True)
-        fast_act.setChecked(self._prefs.fast_compute)
-        fast_act.setToolTip(
-            "Let BLAS/OpenMP fan out across cores during a Run.\n"
-            "Faster on large frame sets but breaks bit-equal serial↔parallel."
-        )
-        fast_act.toggled.connect(self._on_fast_compute_toggled)
-
-    def _on_fast_compute_toggled(self, enabled: bool) -> None:
-        self._prefs.fast_compute = enabled
-        self._status_bar.set_items([
-            "Ready",
-            "Fast compute: ON" if enabled else "Fast compute: OFF",
-        ])
+    def _on_validate_optical_stack(self) -> None:
+        if self._ensure_optical_config_ready(interactive=True):
+            self._status_bar.set_items(["Ready", "Optical stack is complete"])
 
     def _build_view_menu(self, menu) -> None:
         menu.addAction("Toggle Dark Mode", lambda: tokens.set_dark_mode(not tokens.is_dark))
@@ -1415,38 +1480,50 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About OpenFCD",
-            "<b>OpenFCD</b> v0.0.1<br>"
+            f"<b>OpenFCD</b> v{__version__}<br>"
             "Free-surface height reconstruction from synthetic-Schlieren video.<br><br>"
-            "Pipeline: Preprocess → Compute → Postprocess.<br>"
-            "GUI · CLI parity via shared stage chain.",
+            "Pipeline: Preprocess → Compute → Postprocess.",
         )
 
     def _on_open_docs(self) -> None:
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl("https://github.com/xunhe730/OpenFCD#readme"))
 
-        # Walk up from this module to find the repo root containing docs/.
-        candidate = Path(__file__).resolve()
-        for parent in candidate.parents:
-            docs = parent / "docs"
-            if docs.is_dir():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(docs)))
-                return
-        self._status_bar.set_items(["Help", "docs/ folder not found"])
+    # Session events
+    def _on_session_opened(self, _path: str) -> None:
+        self._compute_queue.clear()
+        self._frame_runner.discard()
+        self._toolbar.set_running(False)
+        self._status_bar.hide_progress()
+        self._title_bar.is_dirty = self._session.is_dirty
+        self._current_frame_idx = -1
+        data = self._session.project.data
+        self._show_project(
+            select_frames=not self._session.project.reference.source
+            and not data.disabled_frame_indices
+        )
+        # Replace the image or scene of the previous project.
+        if self._frames and self._current_frame_idx < 0:
+            self._on_slider_frame_changed(0)
+        if self._current_scene_id is None:
+            if self._frames:
+                self._center_stack.setCurrentWidget(self._preview)
+            else:
+                self._scene_coord.show_start_page()
 
-    # ── Session events ──────────────────────────────────────────────
-    def _on_session_opened(self, path: str) -> None:
-        # New project → clear per-session state from any previous project.
+    def _show_project(self, *, select_frames: bool = False) -> None:
+        """Load the open project into all panels, optionally offering the frame selection."""
+        # Clear the state left by the previously open project.
         self._frame_eta_cache = {}
         self._run_eta_frames = None
         self._run_eta_mean = None
-        # Pending batch-compute queue is project-scoped; drop it.
-        self._compute_queue = []
-        proj_path = Path(path)
+        self._loaded_run_id = None
+        self._selected_reference_path = None
+        self._current_scene_id = None
+        self._scene_slider_pos = {}
+        proj_path = self._session.project_path
         name = proj_path.name
         self._title_bar.set_project_title(f"{name} — OpenFCD")
 
-        # Scan frames
         proj = self._session.project
         repaired = False
         if proj:
@@ -1455,27 +1532,11 @@ class MainWindow(QMainWindow):
         ref_idx = -1
         if proj and proj.data.frames_dir:
             from openfcd.io.image import scan_frames
+
             frames = scan_frames(proj.data.frames_dir, proj.data.pattern)
 
-            # Show image picker to let user filter frames before import.
-            # Skip if reference.source is already set — project was previously imported.
-            if frames and not proj.reference.source:
-                from openfcd.gui.dialogs.image_picker import ImagePickerDialog
-                picker = ImagePickerDialog(self, frames=frames)
-                if picker.exec() == ImagePickerDialog.DialogCode.Accepted:
-                    frames = picker.selected_frames
-                    if picker.auto_ref_enabled and frames:
-                        self._auto_build_reference(
-                            proj=proj,
-                            project_dir=proj_path,
-                            frames=frames,
-                            reducer=picker.auto_ref_reducer,
-                        )
-                        synth_ref = proj_path / "reference_built.jpg"
-                        if synth_ref.exists():
-                            frames = [synth_ref] + frames
-
-            # Find ref index
+            if frames and select_frames:
+                self._select_frames(proj, proj_path, frames)
             if proj.reference.source:
                 for i, f in enumerate(frames):
                     if f.name == proj.reference.source:
@@ -1483,27 +1544,35 @@ class MainWindow(QMainWindow):
                         break
 
         self._frames = frames
+        self._auto_mask_flow.open_project(
+            proj_path,
+            frame_paths=frames,
+            disabled_indices=(proj.data.disabled_frame_indices if proj else ()),
+        )
+        self._properties.image_properties_panel.set_mask_mode(
+            str(getattr(proj.mask, "mode", "manual")) if proj else "manual"
+        )
+        reference_images = _project_reference_images(proj_path, proj) if proj else []
 
-        # Data-driven tree population
+        runs = self._run_tree_items()
         self._sim_tree.populate_from_session(
             project_name=name.replace(".ofcd", ""),
             frames=frames,
             ref_index=ref_idx,
+            reference_images=reference_images,
+            runs=runs,
         )
+        self._sim_tree.set_frame_mask_states(self._auto_mask_flow.frame_states)
 
-        # Restore disabled frame state
         if proj and proj.data.disabled_frame_indices:
             for idx in proj.data.disabled_frame_indices:
                 self._sim_tree.set_frame_disabled(idx, True)
 
-        # Load scenes into SimTree
         self._sim_tree.populate_scenes(self._session.scenes)
 
-        # Setup preview slider
         self._preview.setup_slider(len(frames))
         self._populate_compute_panel_from_project()
 
-        # Update import panel info
         if proj:
             self._properties.import_panel.set_info(
                 proj.data.frames_dir or "",
@@ -1511,51 +1580,370 @@ class MainWindow(QMainWindow):
                 len(frames),
             )
 
-        # Update status bar
         if frames:
             frame_msg = f"{len(frames)} frames"
         else:
             pattern = proj.data.pattern if proj else "Img*.jpg"
             frame_msg = f'0 frames — pattern "{pattern}" matched nothing'
-        self._status_bar.set_items([
-            "Ready",
-            frame_msg,
-            "Optical defaults repaired" if repaired else "",
-        ])
+        self._status_bar.set_items(
+            [
+                "Ready",
+                frame_msg,
+                "Optical defaults repaired" if repaired else "",
+            ]
+        )
 
-        # Load annotation if exists and populate AnnotationPanel
-        ann_path = proj_path / "annotations" / "default.json"
-        if ann_path.exists():
-            from openfcd.io.annotation import load as load_annotation
-            _ann = load_annotation(ann_path)
-            roi = _ann.roi
-            panel = self._properties.image_properties_panel
-            if not roi.is_empty:
-                panel.set_roi(int(roi.x), int(roi.y), int(roi.width), int(roi.height))
-                self._preview.show_roi(int(roi.y), int(roi.x), int(roi.height), int(roi.width))
-            else:
-                panel.set_roi(0, 0, 0, 0)
-            total_masks = len(_ann.polygons) + sum(
-                len(v) for v in _ann.frame_polygons.values()
-            )
-            if total_masks > 0:
-                panel.set_mask_status(
-                    f"{total_masks} mask{'s' if total_masks != 1 else ''} defined"
-                )
-            else:
-                panel.set_mask_status("No masks")
+        ann = self._session.annotation
+        panel = self._properties.image_properties_panel
+        if ann.roi.is_empty:
+            panel.set_roi(0, 0, 0, 0)
+        else:
+            roi = ann.roi
+            panel.set_roi(int(roi.x), int(roi.y), int(roi.width), int(roi.height))
+            self._preview.show_roi(int(roi.y), int(roi.x), int(roi.height), int(roi.width))
+        total_masks = len(ann.polygons) + sum(len(v) for v in ann.frame_polygons.values())
+        panel.set_mask_status(
+            f"{total_masks} mask{'s' if total_masks != 1 else ''} defined"
+            if total_masks
+            else "No masks"
+        )
 
-        # Step 3: Auto-restore eta from last completed run
+        # Restore the recorded run. Projects from older versions may lack
+        # ui_state.last_run_id, and its run folder may have been removed. Fall back
+        # to the last run by name that has results.h5 and remember it.
         last_run_id = self._session.last_run_id
-        if last_run_id and self._session.project_path:
-            results_path = self._session.project_path / "runs" / last_run_id / "results.h5"
-            if results_path.exists():
-                self._load_run_results(last_run_id)
-            else:
-                # Self-heal: stale last_run_id — clear and persist
+        if self._session.project_path:
+            results_path = (
+                self._session.project_path / "runs" / last_run_id / "results.h5"
+                if last_run_id
+                else None
+            )
+            if results_path is None or not results_path.exists():
                 if self._session.store:
-                    self._session.store.last_run_id = None
-                self._session.save()
+                    for run in reversed(self._session.store.list_runs()):
+                        candidate = str(run.get("run_id", ""))
+                        candidate_path = (
+                            self._session.project_path / "runs" / candidate / "results.h5"
+                        )
+                        if candidate and candidate_path.exists():
+                            last_run_id = candidate
+                            self._session.store.last_run_id = candidate
+                            self._session.save()
+                            break
+                    else:
+                        # No run has results: clear the stale pointer.
+                        self._session.store.last_run_id = None
+                        self._session.save()
+                        last_run_id = None
+            if last_run_id:
+                self._load_run_results(
+                    last_run_id,
+                    eager_summary=False,
+                    eager_frame_cache=False,
+                )
+                self._ensure_default_result_scenes(last_run_id)
+                self._select_initial_result_scene(last_run_id)
+
+    def _select_frames(self, proj, project_dir: Path, frames: list[Path]) -> None:
+        """Let the user choose the frames to compute; disable the others and save.
+
+        All frames stay in the frame list, so that frame indices stored in the
+        project keep their meaning.
+        """
+        from openfcd.gui.dialogs.image_picker import ImagePickerDialog
+
+        picker = ImagePickerDialog(self, frames=frames, unchecked=proj.data.disabled_frame_indices)
+        if picker.exec() != ImagePickerDialog.DialogCode.Accepted:
+            return
+        selected = set(picker.selected_frames)
+        if picker.auto_ref_enabled and selected:
+            self._auto_build_reference(
+                proj=proj,
+                project_dir=project_dir,
+                frames=[path for path in frames if path in selected],
+                reducer=picker.auto_ref_reducer,
+            )
+        proj.data.disabled_frame_indices = [
+            i
+            for i, path in enumerate(frames)
+            if path not in selected or path.name == proj.reference.source
+        ]
+        self._session.save()
+
+    def _ensure_default_result_scenes(self, run_id: str) -> None:
+        """Add default result scenes for a run that lacks them.
+
+        A project run from the CLI has ``results.h5`` but no saved scenes. Only
+        frame indices are read here; η arrays are loaded on demand.
+        """
+        if not self._session.project_path:
+            return
+        self.__dict__.setdefault("_run_result_loader", RunResultLoader())
+        frame_indices = self._run_result_loader.list_frame_indices(
+            self._session.project_path,
+            run_id,
+        )
+        if not frame_indices:
+            return
+
+        from openfcd.io.scene import SceneSpec, SceneType
+
+        def _kind(spec) -> str:
+            value = spec.type.value if hasattr(spec.type, "value") else str(spec.type)
+            return str(value)
+
+        # A repeated run may cover other frames than the one before it.
+        for spec in self._session.scenes:
+            if str(spec.run_id or "") != str(run_id):
+                continue
+            if spec.id == SceneCoordinator._sample_eta_scene_id(run_id):
+                frames = SceneCoordinator._uniform_sample(frame_indices, limit=24)
+            elif spec.id in {"auto-eta-map", "auto-rms-map"}:
+                frames = frame_indices
+            else:
+                continue
+            if list(spec.frame_indices) != list(frames):
+                self._session.update_scene(spec.model_copy(update={"frame_indices": frames}))
+
+        existing_ids = {spec.id for spec in self._session.scenes}
+        existing_kinds = {
+            _kind(spec) for spec in self._session.scenes if str(spec.run_id or "") == str(run_id)
+        }
+
+        def _unique_scene_id(base: str) -> str:
+            if base not in existing_ids:
+                existing_ids.add(base)
+                return base
+            idx = 2
+            while f"{base}-{idx}" in existing_ids:
+                idx += 1
+            scene_id = f"{base}-{idx}"
+            existing_ids.add(scene_id)
+            return scene_id
+
+        created_at = datetime.now(UTC).isoformat()
+        defaults = []
+        sample_scene_id = SceneCoordinator._sample_eta_scene_id(run_id)
+        if sample_scene_id not in existing_ids:
+            defaults.append(
+                SceneSpec(
+                    id=_unique_scene_id(sample_scene_id),
+                    name=f"η Samples — {run_id}",
+                    type=SceneType.ETA_MAP,
+                    frame_indices=SceneCoordinator._uniform_sample(frame_indices, limit=24),
+                    created_at=created_at,
+                    run_id=run_id,
+                )
+            )
+        if SceneType.ETA_MAP.value not in existing_kinds:
+            defaults.append(
+                SceneSpec(
+                    id=_unique_scene_id("auto-eta-map"),
+                    name="η Map — latest run",
+                    type=SceneType.ETA_MAP,
+                    frame_indices=frame_indices,
+                    created_at=created_at,
+                    run_id=run_id,
+                )
+            )
+        if SceneType.RMS.value not in existing_kinds:
+            defaults.append(
+                SceneSpec(
+                    id=_unique_scene_id("auto-rms-map"),
+                    name="RMS — latest run",
+                    type=SceneType.RMS,
+                    frame_indices=frame_indices,
+                    created_at=created_at,
+                    run_id=run_id,
+                )
+            )
+        if not defaults:
+            return
+        for spec in defaults:
+            self._session.add_scene(spec)
+        self._session.save()
+        missing_counts = self._compute_missing_counts(run_id)
+        self._sim_tree.populate_scenes(self._session.scenes, missing_counts)
+        self._status_bar.set_items(
+            [
+                "Ready",
+                f"{len(frame_indices)} result frames",
+                f"{len(defaults)} default result scene(s) added",
+            ]
+        )
+
+    def _select_initial_result_scene(self, run_id: str) -> None:
+        """Select the preferred result scene after opening a run.
+
+        Does nothing if a scene is already selected. Selection goes through the
+        normal scene handler; no η arrays are read here.
+        """
+        if self._current_scene_id or not self._session.scenes:
+            return
+
+        def _kind(spec) -> str:
+            value = spec.type.value if hasattr(spec.type, "value") else str(spec.type)
+            return str(value)
+
+        sample_scene_id = SceneCoordinator._sample_eta_scene_id(run_id)
+        ordered_types = {"eta_map": 1, "rms": 2, "profile": 3}
+        candidates = [
+            spec
+            for spec in self._session.scenes
+            if not spec.run_id or str(spec.run_id) == str(run_id)
+        ]
+        if not candidates:
+            return
+        spec = sorted(
+            candidates,
+            key=lambda s: (
+                0 if str(s.run_id or "") == str(run_id) else 1,
+                0 if s.id == sample_scene_id else 1,
+                ordered_types.get(_kind(s), 99),
+            ),
+        )[0]
+        if not hasattr(self._sim_tree, "find_scene_item"):
+            return
+        item = self._sim_tree.find_scene_item(spec.id)
+        if item is None:
+            return
+
+        was_blocked = False
+        if hasattr(self._sim_tree, "blockSignals"):
+            was_blocked = self._sim_tree.blockSignals(True)
+        try:
+            self._sim_tree.setCurrentItem(item)
+        finally:
+            if hasattr(self._sim_tree, "blockSignals"):
+                self._sim_tree.blockSignals(was_blocked)
+        self._scene_coord.on_node_selected("scene_item")
+        self._status_bar.set_items(
+            [
+                "Ready",
+                f"Showing results: {spec.name}",
+            ]
+        )
+
+    def _run_tree_items(self) -> list[dict[str, str]]:
+        if not self._session.has_project or self._session.store is None:
+            return []
+        items: list[dict[str, str]] = []
+        for run in self._session.store.list_runs():
+            run_id = str(run.get("run_id") or run.get("id") or "")
+            if not run_id:
+                continue
+            raw_status = str(run.get("status", ""))
+            status = self._normalise_run_status(raw_status)
+            detail_parts = [raw_status] if raw_status and raw_status != status else []
+            backend = run.get("execution_backend")
+            if backend:
+                detail_parts.append(str(backend))
+            items.append(
+                {
+                    "id": run_id,
+                    "status": status,
+                    "detail": " · ".join(detail_parts),
+                }
+            )
+        return items
+
+    def _on_delete_runs(self, run_ids: list[str]) -> None:
+        """Permanently delete the selected runs after confirmation."""
+        if not self._session.has_project or self._session.store is None:
+            return
+        managed = {
+            str(run.get("run_id") or run.get("id") or "") for run in self._session.store.list_runs()
+        }
+        selected = sorted({str(run_id) for run_id in run_ids if str(run_id) in managed})
+        if not selected:
+            return
+        if self._run_ctrl.is_running and "run-latest" in selected:
+            QMessageBox.warning(
+                self,
+                "Run in Progress",
+                "The results of the active run cannot be deleted. "
+                "Wait for the run to finish or cancel it first.",
+            )
+            return
+
+        project_path = self._session.project_path
+        total_bytes = (
+            sum(_directory_size_bytes(project_path / "runs" / run_id) for run_id in selected)
+            if project_path is not None
+            else 0
+        )
+        selected_set = set(selected)
+        dependent_scenes = [
+            spec for spec in self._session.scenes if str(spec.run_id or "") in selected_set
+        ]
+        shown = selected[:10]
+        run_lines = "\n".join(f"  • {run_id}" for run_id in shown)
+        if len(selected) > len(shown):
+            run_lines += f"\n  • … and {len(selected) - len(shown)} more"
+        scene_note = (
+            f"\n\n{len(dependent_scenes)} linked Scene(s) will remain in the project "
+            "but their deleted result data will no longer be available."
+            if dependent_scenes
+            else ""
+        )
+        reply = QMessageBox.warning(
+            self,
+            "Permanently delete Run results?",
+            f"This will permanently delete {len(selected)} Run(s) "
+            f"({_format_file_size(total_bytes)}):\n\n"
+            f"{run_lines}"
+            f"{scene_note}\n\n"
+            "Auto Mask annotations are separate and will not be deleted.\n"
+            "This action cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            deleted = self._session.store.delete_runs(selected)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Delete Run failed", str(exc))
+            return
+        if not deleted:
+            return
+
+        deleted_set = set(deleted)
+        if getattr(self, "_loaded_run_id", None) in deleted_set:
+            self._frame_eta_cache.clear()
+            self._run_eta_frames = None
+            self._run_eta_mean = None
+            self._loaded_run_id = None
+            self._preview.clear_eta_overlay()
+            self._toolbar.set_preview_available(False)
+            self._toolbar.set_preview_on(False)
+
+        self._sim_tree.populate_runs(self._run_tree_items())
+        if not self._scene_coord.reload_shown_scene():
+            item = self._sim_tree.currentItem()
+            if item is not None and item.data(0, ROLE_NODE_TYPE) == NodeType.RUNS:
+                self._properties.show_figure_properties("runs")
+                self._scene_coord.show_start_page()
+        remaining = len(self._session.store.list_runs())
+        self._status_bar.set_items(
+            [
+                "Ready",
+                f"Deleted {len(deleted)} Run(s)",
+                f"{remaining} remaining",
+            ]
+        )
+
+    @staticmethod
+    def _normalise_run_status(status: str) -> str:
+        value = str(status).strip().lower()
+        if value in {"ok", "done", "success", "succeeded", "complete", "completed"}:
+            return "done"
+        if value in {"fail", "failed", "error"}:
+            return "failed"
+        if value in {"pending", "running", "cancelled", "canceled"}:
+            return value
+        return value or "pending"
 
     def _auto_build_reference(
         self,
@@ -1564,15 +1952,14 @@ class MainWindow(QMainWindow):
         frames: list[Path],
         reducer: str,
     ) -> None:
-        """Build and persist a synthetic reference from the selected frames."""
+        """Build a reference image from the frames and save it in the project."""
         from openfcd.core.reference_builder import build_reference_from_paths
 
         if len(frames) < 5:
             QMessageBox.warning(
                 self,
-                "Auto-reference",
-                f"Need >=5 frames for a stable mean; got {len(frames)}. "
-                "Continuing anyway.",
+                "Build Reference",
+                f"A stable mean needs at least 5 frames; only {len(frames)} are selected.",
             )
         progress = QProgressDialog(
             f"Building reference ({reducer} of {len(frames)} frames)...",
@@ -1589,16 +1976,16 @@ class MainWindow(QMainWindow):
             out_npy = Path(project_dir) / "reference_built.npy"
             out_jpg = Path(project_dir) / "reference_built.jpg"
             np.save(out_npy, ref_img)
-            # Also write an 8-bit JPG so the SimTree can show a thumbnail and
-            # the filename-based ref-index lookup in _on_session_opened picks
-            # this entry up. _resolve_reference prefers the sibling .npy
-            # (full float precision) when both exist.
-            # load_gray() may return float64 in [0, 1] (for RGB inputs via
-            # rgb2gray) or [0, 255] (for grayscale JPG/PNG cast direct to
-            # float). Normalize so the saved JPG always uses the full 8-bit
-            # range without saturating to white.
-            from skimage.io import imsave as _imsave
+            # The 8-bit JPG is the tree thumbnail and the name stored in
+            # reference.source; load_reference_source prefers the sibling .npy,
+            # which keeps full float precision.
+            # load_gray() returns float64 in [0, 1] for RGB inputs (rgb2gray)
+            # but [0, 255] for 8-bit grayscale inputs, so scale accordingly to
+            # avoid a saturated white image.
             import warnings as _warnings
+
+            from skimage.io import imsave as _imsave
+
             arr = ref_img.astype(np.float64, copy=False)
             arr_u8 = (
                 np.clip(arr * 255.0, 0.0, 255.0)
@@ -1608,8 +1995,7 @@ class MainWindow(QMainWindow):
             with _warnings.catch_warnings():
                 _warnings.simplefilter("ignore")
                 _imsave(str(out_jpg), arr_u8)
-            proj.reference.mode = "build"  # type: ignore[union-attr]
-            proj.reference.source = "reference_built.jpg"  # type: ignore[union-attr]
+            self._set_reference_source("build", "reference_built.jpg")
             proj.reference.build_params = {  # type: ignore[union-attr]
                 "reducer": reducer,
                 "n": len(frames),
@@ -1617,9 +2003,11 @@ class MainWindow(QMainWindow):
                 "explicit": True,
             }
             self._session.save()
-            self._status_bar.set_items([
-                f"Auto-built reference: {reducer} of {len(frames)} frames",
-            ])
+            self._status_bar.set_items(
+                [
+                    f"Auto-built reference: {reducer} of {len(frames)} frames",
+                ]
+            )
         finally:
             progress.close()
 
@@ -1627,21 +2015,15 @@ class MainWindow(QMainWindow):
         self._title_bar.is_dirty = self._session.is_dirty
 
     def _on_session_saved(self) -> None:
-        self._title_bar.is_saving = False
+        self._title_bar.is_dirty = self._session.is_dirty
 
-        # Also save annotation
-        if self._session.project_path:
-            ann_dir = self._session.project_path / "annotations"
-            ann_dir.mkdir(exist_ok=True)
-            # TODO: get annotation from AnnotationPanel once built
-
-    # ── Run events ──────────────────────────────────────────────────
-    # Map each stage's local 0..1 progress onto a slice of the global bar so
-    # Preprocess (fast) doesn't shoot to 100% before Compute starts.
+    # Run events
+    # Each stage reports progress in 0..1, mapped onto its slice of the bar so
+    # that a fast Preprocess does not reach 100 % before Compute starts.
     _STAGE_RANGES = {
         "preprocess": (0.0, 0.05),
-        "compute":    (0.05, 0.95),
-        "postprocess":(0.95, 1.0),
+        "compute": (0.05, 0.95),
+        "postprocess": (0.95, 1.0),
     }
 
     def _on_stage_event(self, event) -> None:
@@ -1651,8 +2033,7 @@ class MainWindow(QMainWindow):
 
         lo, hi = self._STAGE_RANGES.get(stage.lower(), (0.0, 1.0))
         if progress is None:
-            # Info/heartbeat event — keep the bar at the stage floor instead
-            # of snapping to 0% (which used to make the bar look frozen).
+            # Info events carry no progress: hold the bar at the stage floor.
             global_pct = int(lo * 100)
         else:
             local = max(0.0, min(1.0, float(progress)))
@@ -1666,156 +2047,78 @@ class MainWindow(QMainWindow):
             self._status_bar.set_items(["Running", stage, label_pct])
 
     def _compute_missing_counts(self, run_id: str) -> dict[str, int]:
-        """For each scene, count how many frame_indices are absent in results.h5."""
-        if not self._session.project_path:
-            return {}
-        h5_path = self._session.project_path / "runs" / run_id / "results.h5"
-        if not h5_path.exists():
-            return {}
-        try:
-            from openfcd.io.result import HDF5ResultStore
-            store = HDF5ResultStore.open(h5_path, "r")
-            available = set(store.list_frames("default"))
-            store.close()
-        except Exception:
-            return {}
-        result = {}
-        for spec in self._session.scenes:
-            missing = sum(1 for idx in spec.frame_indices if idx not in available)
-            if missing:
-                result[spec.id] = missing
-        return result
+        """Map scene ID to its number of frames missing from results.h5, if any."""
+        self.__dict__.setdefault("_run_result_loader", RunResultLoader())
+        return self._run_result_loader.compute_missing_counts(
+            self._session.project_path, run_id, self._session.scenes
+        )
 
-    def _load_run_results(self, run_id: str) -> None:
-        """Load eta results from a completed run's results.h5 into GUI state.
+    def _load_run_results(
+        self,
+        run_id: str,
+        *,
+        eager_summary: bool = True,
+        eager_frame_cache: bool = True,
+    ) -> None:
+        """Load the results.h5 of a run into the window state.
 
-        Sets _run_eta_frames, _run_eta_mean, and _frame_eta_cache.
-        Updates the preview widget if results loaded successfully.
-        Safe to call from both _on_run_finished and _on_session_opened.
+        ``eager_summary`` reads the mean η and ``eager_frame_cache`` the per-frame
+        η arrays, unless they exceed the size limit of the loader.
         """
-        if not self._session.project_path:
+        self.__dict__.setdefault("_run_result_loader", RunResultLoader())
+        bundle = self._run_result_loader.load(
+            self._session.project_path,
+            run_id,
+            self._frames,
+            load_summary=eager_summary,
+            load_frame_cache=eager_frame_cache,
+        )
+        if bundle is None:
             return
+        self._apply_run_result_bundle(bundle)
 
-        from openfcd.io.result import HDF5ResultStore
-        results_path = self._session.project_path / "runs" / run_id / "results.h5"
-        if not results_path.exists():
-            return
+    def _apply_run_result_bundle(self, bundle: RunResultBundle) -> None:
+        """Store a loaded run bundle and refresh the preview."""
+        self._loaded_run_id = bundle.run_id
+        self._run_eta_frames = bundle.eta_frames
+        self._run_eta_mean = bundle.eta_mean
+        for idx, eta in bundle.frame_index_to_eta.items():
+            if 0 <= idx < len(self._frames):
+                self._frame_eta_cache[idx] = eta
 
-        # Load per-frame η by filename. HDF5 frame IDs are run-local ordinals;
-        # the GUI's image list can be filtered/reordered, so never bind by idx.
-        self._run_eta_frames = None
-        self._run_eta_mean = None
-        result_store = None
-        try:
-            result_store = HDF5ResultStore.open(results_path, "r")
-            batches = result_store.list_batches()
-            if not batches:
-                return
-            batch = batches[0]
-
-            try:
-                self._run_eta_mean = np.asarray(result_store.read_summary(batch, "eta_mean"))
-            except Exception:
-                self._run_eta_mean = None
-
-            frame_ids = result_store.list_frames(batch)
-            # η arrays are full-frame with NaN outside ROI. For typical camera
-            # images (3712×5568 float64 ≈ 165 MB/frame), allow up to 4 GB so
-            # experiments with up to ~24 frames cache per-frame previews.
-            _guard_bytes = 4_000_000_000
-            eta_by_name: dict[str, np.ndarray] = {}
-            _per_frame_bytes = 0
-            for fid in frame_ids:
-                try:
-                    arr = result_store.read_frame(batch, fid)
-                    if arr.ndim == 2 and arr.size > 1:
-                        if _per_frame_bytes == 0:
-                            _per_frame_bytes = arr.nbytes
-                        if _per_frame_bytes * len(frame_ids) > _guard_bytes:
-                            eta_by_name = {}
-                            break
-                        attrs = result_store.read_frame_attrs(batch, fid)
-                        frame_name = Path(str(attrs.get("frame_path", ""))).name
-                        if frame_name:
-                            eta_by_name[frame_name] = np.asarray(arr, dtype=np.float64)
-                except Exception:
-                    pass
-
-            matched = [eta_by_name.get(f.name) for f in self._frames]
-            valid = [a for a in matched if a is not None]
-            if valid:
-                shape = valid[0].shape
-                stack = np.full((len(self._frames),) + shape, np.nan, dtype=np.float64)
-                for i, arr in enumerate(matched):
-                    if arr is not None and arr.shape == shape:
-                        stack[i] = arr
-                self._run_eta_frames = stack
-        except Exception as e:
-            import logging
-            logging.exception(f"Failed to load run results: {e}")
-        finally:
-            if result_store is not None:
-                result_store.close()
-
-        # Populate per-frame cache from Run results so frame navigation works.
         if self._run_eta_frames is not None:
-            for i, eta in enumerate(self._run_eta_frames):
-                if 0 <= i < len(self._frames) and not np.all(np.isnan(eta)):
-                    self._frame_eta_cache[i] = eta
-
-        # Display in the preview widget.
-        if self._run_eta_frames is not None:
-            self._center_stack.setCurrentWidget(self._preview)
-            self._preview.set_preview_toggle_visible(True)
-            self._preview.set_preview_mode(True)
             self._toolbar.set_preview_available(True)
             self._toolbar.set_preview_on(True)
             self._reapply_run_eta()
 
-    def _on_run_finished(self, _run_id: str) -> None:
+    def _on_run_finished(self, run_id: str) -> None:
         self._toolbar.set_running(False)
         self._status_bar.hide_progress()
+        self._session.refresh_scenes(run_id)
+        self._session.save()
+        self._sim_tree.populate_runs(self._run_tree_items())
+        self._sim_tree.populate_scenes(self._session.scenes, self._compute_missing_counts(run_id))
+        self._ensure_default_result_scenes(run_id)
+        self._load_run_results(run_id)
+        self._show_new_results()
+        self._status_bar.set_items(["Ready", "Run complete"])
 
-        # Refresh all scenes to use the new run
-        self._session.refresh_scenes(_run_id)
-        # Invalidate RMS view caches (force recompute with new data)
-        if hasattr(self, "_scene_container"):
-            self._scene_container._rms_view._cached_spec_id = None
-            self._scene_container._rms_view._cached_rms = None
-        # Re-populate SimTree scene nodes with updated specs + badges
-        missing_counts = self._compute_missing_counts(_run_id)
-        self._sim_tree.populate_scenes(self._session.scenes, missing_counts)
-        n_scenes = len(self._session.scenes)
-        if n_scenes > 0:
-            self._status_bar.set_items(["Ready", "Computation complete", f"{n_scenes} scenes refreshed"])
-        else:
-            self._status_bar.set_items(["Ready", "Computation complete"])
-
-        if not self._session.project_path:
+    def _show_new_results(self) -> None:
+        """Refresh the scene or run summary on display, or else show the preview."""
+        if self.__dict__.get("_current_scene_id"):
+            self._scene_coord.reload_shown_scene()
             return
-
-        self._load_run_results(_run_id)
-        if self._run_eta_frames is not None:
-            self._status_bar.set_items(["Run done", "Preview: ON"])
-
-        # Show "N scenes refreshed" for 3 seconds then restore to "Ready"
-        from PyQt6.QtCore import QTimer
-        n_scenes = len(self._session.scenes)
-        if n_scenes > 0:
-            self._status_bar.set_items(["Run done", f"{n_scenes} scenes refreshed"])
-            QTimer.singleShot(3000, lambda: self._status_bar.set_items(["Ready"]))
-        else:
-            self._status_bar.set_items(["Ready", "Computation complete"])
-
-    def _on_preview_mode_changed(self, enabled: bool) -> None:
-        """Preview toggle flipped — re-apply per-frame η if available."""
-        self._reapply_run_eta()
+        item = self._sim_tree.currentItem()
+        if item is not None and item.data(0, ROLE_NODE_TYPE) == NodeType.RUN_ITEM:
+            self._scene_coord.on_node_selected("run_item")
+        elif self._run_eta_frames is not None:
+            self._center_stack.setCurrentWidget(self._preview)
 
     def _reapply_run_eta(self) -> None:
-        """Apply η overlay for the current frame using unified cache.
+        """Show or clear the η overlay for the current frame.
 
-        Priority: unified per-frame cache > loaded run stack.
-        Respects the toolbar Preview ON/OFF and Overlap toggle.
+        The per-frame cache takes priority over the loaded run stack. Follows the
+        toolbar Preview, Overlap and Colorbar toggles.
         """
         preview_on = self._toolbar.preview_on() if hasattr(self._toolbar, "preview_on") else False
         if not preview_on:
@@ -1824,22 +2127,20 @@ class MainWindow(QMainWindow):
 
         eta = None
 
-        # 1. Single-frame compute cache — user explicitly computed this frame;
-        #    takes priority so fresh results always appear over stale Run data.
+        # A fresh single-frame result takes priority over older run data.
         if self._current_frame_idx in self._frame_eta_cache:
             eta = self._frame_eta_cache[self._current_frame_idx]
 
-        # 2. Run per-frame result for this frame
-        if eta is None and (self._run_eta_frames is not None
-                and 0 <= self._current_frame_idx < self._run_eta_frames.shape[0]):
+        if eta is None and (
+            self._run_eta_frames is not None
+            and 0 <= self._current_frame_idx < self._run_eta_frames.shape[0]
+        ):
             candidate = self._run_eta_frames[self._current_frame_idx]
             if not np.all(np.isnan(candidate)):
                 eta = candidate
 
-        # 3. Run mean (fallback when per-frame unavailable)
-        # Do not fall back to eta_mean for an individual frame. If a frame has
-        # no matching run result, showing the aggregate makes the frame look
-        # incorrectly computed.
+        # No fallback to eta_mean: showing the aggregate for a frame without a
+        # result would make that frame look incorrectly computed.
 
         if eta is None:
             self._preview.clear_eta_overlay()
@@ -1850,38 +2151,166 @@ class MainWindow(QMainWindow):
             self._preview.set_colorbar(self._toolbar.colorbar_on())
         self._preview.show_eta_overlay(np.asarray(eta), show_overlap=overlap)
 
+    def _auto_mask_report_record(self, frame_name: str) -> dict | None:
+        if not self._session.project_path:
+            return None
+        report_path = self._session.project_path / "annotations" / "auto_mask_report.json"
+        if not report_path.exists():
+            return None
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        for rec in report.get("frames", []):
+            if rec.get("frame") == frame_name:
+                return rec
+        return None
+
+    def _format_auto_mask_status(self, frame_name: str, has_polygon: bool) -> str:
+        rec = self._auto_mask_report_record(frame_name)
+        if rec is None:
+            return "Body polygon" if has_polygon else "Unset"
+        if rec.get("confirmed"):
+            label = "Confirmed"
+        elif rec.get("needs_review"):
+            label = "Needs review"
+        elif rec.get("source") == "anchor":
+            label = "Anchor"
+        elif rec.get("source") == "propagated":
+            label = "Propagated"
+        else:
+            label = str(rec.get("source") or "Unset").replace("_", " ").title()
+        confidence = rec.get("confidence")
+        fit_mode = rec.get("fit_mode_applied") or rec.get("fit_mode_requested")
+        if fit_mode:
+            label = f"{label}/{fit_mode}"
+        if confidence is None:
+            return label
+        try:
+            return f"{label} ({float(confidence):.2f})"
+        except (TypeError, ValueError):
+            return label
+
+    def _refresh_current_annotation_overlay(self) -> None:
+        panel = self._properties.image_properties_panel
+        if not self._session.has_project or self._current_frame_idx < 0:
+            panel.set_mask_status("Not set")
+            panel.set_auto_mask_status("Unset")
+            return
+        if self._current_frame_idx >= len(self._frames):
+            panel.set_mask_status("Not set")
+            panel.set_auto_mask_status("Unset")
+            return
+
+        frame = self._frames[self._current_frame_idx]
+        ann = self._session.annotation
+        self._preview.clear_mask_overlay()
+        dilate_px = self._body_padding_px()
+        panel.set_dilate_effective_px(dilate_px)
+        raw_shown = False
+        try:
+            from openfcd.io.auto_mask_store import AutoMaskStore
+
+            store = AutoMaskStore(self._session.project_path)
+            workflow = store.load_workflow() or {}
+            active = store.load_active() or {}
+            run_id = _select_auto_mask_overlay_run(
+                workflow,
+                active,
+                frame.name,
+            )
+            if run_id:
+                mask_frame = store.read_frame(str(run_id), frame.name)
+                manifest = store.load_manifest(str(run_id))
+                fit = manifest.get("fit", {}) or {}
+                from openfcd.pipeline.robot_mask import fit_auto_mask_for_compute
+
+                compute_mask, _ = fit_auto_mask_for_compute(
+                    mask_frame.robot_mask,
+                    fit_mode=str(fit.get("mode") or "edge"),
+                    box_method=str(fit.get("box_method") or "min_area_rect"),
+                )
+                self._preview.show_binary_mask(
+                    mask_frame.robot_mask,
+                    dilate_px=dilate_px,
+                    compute_mask=compute_mask,
+                )
+                panel.set_auto_mask_status(
+                    f"{mask_frame.source}/{mask_frame.visibility} "
+                    f"({mask_frame.confidence:.2f}); "
+                    f"{fit.get('mode', 'edge')} + {dilate_px}px margin"
+                )
+                raw_shown = True
+        except (OSError, KeyError, RuntimeError, ValueError):
+            pass
+        polygon = resolve_body_polygon_for_frame(
+            ann, frame_idx=self._current_frame_idx, frame_name=frame.name
+        )
+        if polygon is None:
+            panel.set_mask_status("Not set")
+            if not raw_shown:
+                panel.set_auto_mask_status(self._format_auto_mask_status(frame.name, False))
+            return
+
+        vertices = polygon.tolist()
+        mode_label = "Body Box" if len(vertices) == 4 else "Body Edge"
+        panel.set_mask_status(f"{mode_label}: {len(vertices)} pts")
+        if raw_shown:
+            return
+        panel.set_auto_mask_status(self._format_auto_mask_status(frame.name, True))
+        self._preview.show_mask(vertices, dilate_px=dilate_px)
+
+    def _body_padding_px(self) -> int:
+        """Return the body mask padding in px, or 0 until the image scale is measured."""
+        scale = self._image_scale.px_per_mm(self._session)
+        return body_padding_px(self._session.annotation, scale)
+
+    def _on_image_scale_measured(self) -> None:
+        # Redrawing the overlay would discard points already placed.
+        if self._preview._view._mode == AnnotationMode.NONE:
+            self._refresh_current_annotation_overlay()
+
     def _on_run_failed(self, error: str) -> None:
         self._toolbar.set_running(False)
         self._status_bar.hide_progress()
+        self._sim_tree.populate_runs(self._run_tree_items())
+        # The previous results are still in place; make them available again.
+        if self._loaded_run_id:
+            self._load_run_results(self._loaded_run_id)
         if "cancel" in error.lower():
             self._status_bar.set_items(["Cancelled"])
         else:
             self._status_bar.set_items(["Failed", error[:60]])
+            QMessageBox.warning(self, "Run Failed", error)
 
     def _on_cancel(self) -> None:
-        """Cancel whichever compute path currently owns the toolbar."""
-        single_worker = getattr(self, "_single_frame_worker", None)
-        if single_worker is not None and single_worker.isRunning():
-            single_worker.cancel()
-            self._status_bar.set_items(["Cancelling", "single frame"])
+        """Cancel whichever computation is currently running."""
+        self._compute_queue.clear()
+        if self._frame_runner.is_running:
+            self._frame_runner.cancel()
+            self._status_bar.set_items(["Cancelling", "frame computation"])
+            return
+        if self._auto_mask_flow.is_running:
+            self._auto_mask_flow.cancel()
+            self._status_bar.set_items(["Cancelling", "Auto Mask"])
             return
         if self._run_ctrl.is_running:
             self._run_ctrl.cancel()
             self._status_bar.set_items(["Cancelling", "run"])
 
-    # ── Actions ─────────────────────────────────────────────────────
+    # Actions
     def _on_open(self) -> None:
         start_dir = self._prefs.last_project_dir or ""
-        path = QFileDialog.getExistingDirectory(
-            self, "Open .ofcd Project", start_dir
-        )
+        path = QFileDialog.getExistingDirectory(self, "Open .ofcd Project", start_dir)
         if path:
             self._open_project_path(path)
 
     def _open_project_path(self, path: str) -> None:
+        if not self._can_leave_project():
+            return
         try:
             self._session.open_project(path)
-        except (FileNotFoundError, ValueError) as err:
+        except Exception as err:
             QMessageBox.warning(self, "Open Failed", str(err))
             return
         self._record_recent_project(path)
@@ -1894,6 +2323,9 @@ class MainWindow(QMainWindow):
 
     def _on_new(self) -> None:
         from openfcd.gui.dialogs.new_project_wizard import NewProjectWizard
+
+        if not self._can_leave_project():
+            return
         wizard = NewProjectWizard(self, prefs=self._prefs)
         if wizard.exec() == NewProjectWizard.DialogCode.Accepted:
             target_dir = Path(wizard.project_location) / f"{wizard.project_name}.ofcd"
@@ -1901,9 +2333,8 @@ class MainWindow(QMainWindow):
                 reply = QMessageBox.question(
                     self,
                     "Project Exists",
-                    f"项目已存在：\n{target_dir}\n\n是否覆盖现有项目？此操作将删除该目录下的所有内容。\n\n"
-                    f"Project already exists at:\n{target_dir}\n\nReplace it? "
-                    f"All contents of that directory will be deleted.",
+                    f"A project already exists at\n{target_dir}\n\n"
+                    "Replace it? Everything in that folder will be permanently deleted.",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -1911,6 +2342,7 @@ class MainWindow(QMainWindow):
                     return
                 try:
                     import shutil
+
                     shutil.rmtree(target_dir)
                 except Exception as err:
                     QMessageBox.warning(self, "Replace Failed", str(err))
@@ -1931,37 +2363,25 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Create Failed", str(err))
 
     def _on_run(self) -> None:
-        if not self._session.has_project:
-            QMessageBox.information(
-                self, "No Project",
-                "请先创建或打开一个项目。\nPlease create or open a project first."
-            )
+        if self._frame_runner.is_running:
+            self._status_bar.set_items(["Running", "A frame is still being computed"])
             return
-        proj = self._session.project
-        if proj and not proj.reference.source:
-            QMessageBox.warning(
-                self, "Reference Required",
-                "请先在 Images 列表中右键指定参考帧 (Reference)。\n"
-                "No reference frame set. Right-click an image in the tree → Set as Reference."
-            )
+        if not self._can_compute():
             return
 
-        # Sync ComputePanel UI params to project before starting run
         self._sync_compute_panel_to_project()
         if not self._ensure_optical_config_ready(interactive=True):
             return
-        self._session.save()  # Persist to disk before run
+        self._session.save()  # the run reads the project from disk
 
-        # Parse workers from ComputePanel
         workers_str = self._properties.compute_panel._workers.text().strip()
         workers = _parse_workers_value(workers_str)
         if workers is None:
             self._status_bar.set_items(["Error", f"Invalid workers value: {workers_str}"])
             return
 
-        # A new Run invalidates all previously displayed η overlays, including
-        # single-frame preview cache entries. Otherwise frame navigation can
-        # show stale masks/results even after the HDF5 run has been replaced.
+        # A new run invalidates all cached overlays, single-frame results
+        # included; otherwise frame navigation shows stale results.
         self._frame_eta_cache.clear()
         self._run_eta_frames = None
         self._run_eta_mean = None
@@ -1971,16 +2391,6 @@ class MainWindow(QMainWindow):
         self._status_bar.set_items(["Running", "Initializing..."])
         self._status_bar.show_progress(0, 100)
 
-        # Apply fast-compute toggle: lets BLAS/OpenMP fan out across cores
-        # (gives N-way parallelism even on a single Run). Off → bit-equal mode.
-        import os as _os
-        if self._prefs.fast_compute:
-            _os.environ["OPENFCD_BLAS_THREADS"] = "auto"
-            _os.environ["OPENFCD_STREAM_RESULTS"] = "1"
-        else:
-            _os.environ.pop("OPENFCD_BLAS_THREADS", None)
-            _os.environ.pop("OPENFCD_STREAM_RESULTS", None)
-
         self._run_ctrl.start_run(
             str(self._session.project_path),
             workers=workers,
@@ -1989,55 +2399,254 @@ class MainWindow(QMainWindow):
             session_controller=self._session,
         )
 
-    # ── Annotation handlers ────────────────────────────────────────
+    # Annotation handlers
     def _on_start_roi(self) -> None:
-        """Enter ROI drawing mode on the preview."""
-        try:
-            self._center_stack.setCurrentWidget(self._preview)
-            self._preview.start_roi_mode()
-            self._status_bar.set_items(["ROI mode", "Click and drag to draw region of interest"])
-        except Exception:
-            import traceback
-            import logging
-            logging.error(f"ROI mode error: {traceback.format_exc()}")
-            print(f"ROI mode error: {traceback.format_exc()}")
+        self._center_stack.setCurrentWidget(self._preview)
+        self._preview.start_roi_mode()
+        self._status_bar.set_items(["ROI mode", "Click two opposite corners; Esc cancels"])
 
     def _on_start_mask(self) -> None:
-        """Enter Mask drawing mode on the preview."""
+        """Enter four-point body box drawing mode on the preview."""
+        self._center_stack.setCurrentWidget(self._preview)
+        self._preview.start_mask_mode()
+        self._status_bar.set_items(
+            ["Body Box", "Click FL → FR → BR → BL; right click undo; Esc cancel"]
+        )
+
+    def _on_start_edge(self) -> None:
+        """Enter multi-point body edge drawing mode on the preview."""
+        self._center_stack.setCurrentWidget(self._preview)
+        self._preview.start_edge_mode()
+        self._status_bar.set_items(
+            [
+                "Body Edge",
+                "Left click points; right click/Enter/double click finish; Esc cancel",
+            ]
+        )
+
+    def _on_redraw_current_mask(self) -> None:
+        """Start redrawing the current frame's mask with the selected annotation tool."""
+        self._mask_redraw_in_progress = True
+        self._auto_mask_manual_edit_pending = False
+        self._preview.clear_mask_overlay()
+        annotation_mode = self._properties.image_properties_panel.auto_mask_annotation_mode()
+        if annotation_mode == "edge":
+            self._on_start_edge()
+            self._status_bar.set_items(
+                [
+                    "Trace body edge",
+                    "Left click along the contour; right click or Enter finishes",
+                ]
+            )
+        else:
+            self._on_start_mask()
+            self._status_bar.set_items(
+                [
+                    "Draw four-point body box",
+                    "Click FL → FR → BR → BL; the fourth point finishes automatically",
+                ]
+            )
+
+    def _on_cancel_drawing(self) -> None:
+        self._preview.cancel_annotation()
+        self._status_bar.set_items(["Ready", "Drawing cancelled"])
+
+    def _on_annotation_cancelled(self) -> None:
+        if self._mask_redraw_in_progress:
+            self._mask_redraw_in_progress = False
+            self._refresh_current_annotation_overlay()
+
+    def _navigate_to_frame_name(self, frame_name: str) -> None:
+        for index, path in enumerate(self._frames):
+            if path.name == frame_name:
+                self._sim_tree.select_frame(index)
+                self._preview.set_slider_value(index)
+                self._auto_mask_flow.set_current_frame(frame_name)
+                return
+
+    def _on_mask_mode_changed(self, mode: str) -> None:
+        if mode == "manual":
+            self._set_project_mask_mode("manual")
+            self._status_bar.set_items(["Manual Mask", "Per-frame polygon mode"])
+            return
+        self._on_auto_mask_start_or_continue()
+
+    def _on_auto_mask_start_or_continue(self) -> None:
+        if not self._session.has_project or not self._session.project_path:
+            QMessageBox.warning(self, "Auto Mask", "Open a .ofcd project first.")
+            return
         try:
-            self._center_stack.setCurrentWidget(self._preview)
-            self._preview.start_mask_mode()
-            self._status_bar.set_items(["Mask mode", "Click FL → FR → BR → BL (4 points clockwise)"])
-        except Exception:
-            import traceback
-            import logging
-            logging.error(f"Mask mode error: {traceback.format_exc()}")
-            print(f"Mask mode error: {traceback.format_exc()}")
+            workflow = self._auto_mask_flow.workflow
+            if workflow.get("status") in {None, "idle", "accepted", "failed"}:
+                self._auto_mask_flow.prepare(frame_paths=self._frames)
+            else:
+                target = self._auto_mask_flow.next_required_frame()
+                if target is None:
+                    self._status_bar.set_items(
+                        ["Auto Mask", f"Workflow state: {workflow.get('status', 'idle')}"]
+                    )
+            self._properties.image_properties_panel.set_mask_mode("auto")
+        except Exception as err:
+            QMessageBox.warning(self, "Auto Mask", str(err))
+
+    def _on_auto_mask_next(self) -> None:
+        target = self._auto_mask_flow.next_required_frame()
+        if target is None:
+            self._status_bar.set_items(["Auto Mask", "No unresolved suggested/review frames"])
+
+    def _on_auto_mask_confirm(self) -> None:
+        status = str(self._auto_mask_flow.workflow.get("status", "idle"))
+        if status != "review_required":
+            self._on_auto_mask_mark("present")
+            return
+        if not self._auto_mask_manual_edit_pending:
+            try:
+                start, end = self._auto_mask_flow.acknowledge_current_review_interval()
+                self._status_bar.set_items(
+                    [
+                        "Auto Mask",
+                        f"Flagged range {start + 1}–{end + 1} accepted without re-running SAM2",
+                    ]
+                )
+            except Exception as err:
+                QMessageBox.warning(self, "Auto Mask review", str(err))
+            return
+        self._auto_mask_manual_edit_pending = False
+        self._on_auto_mask_mark("present", navigate=False)
+        self._on_auto_mask_infer()
+
+    def _on_auto_mask_mark(self, visibility: str, *, navigate: bool = True) -> None:
+        try:
+            if visibility in {"absent", "skipped"}:
+                if self._session.has_project and 0 <= self._current_frame_idx < len(self._frames):
+                    frame_name = self._frames[self._current_frame_idx].name
+                    self._session.annotation.frame_polygons.pop(frame_name, None)
+                    self._session.mark_dirty()
+                    self._preview.clear_mask_overlay()
+                self._session.flush_annotation_to_disk()
+            if visibility in {"present", "partial"}:
+                self._session.flush_annotation_to_disk()
+            self._auto_mask_flow.mark_current(
+                visibility,
+                manual_override=self._auto_mask_flow.candidate_run_id is not None,
+            )
+            if navigate:
+                self._auto_mask_flow.next_required_frame()
+            label = {
+                "present": "Mask confirmed",
+                "partial": "Visible part confirmed; frame marked partly outside",
+                "absent": "Body marked outside the image",
+                "skipped": "Frame skipped",
+            }.get(visibility, visibility)
+            self._status_bar.set_items(["Auto Mask", label])
+        except Exception as err:
+            QMessageBox.warning(self, "Auto Mask annotation", str(err))
+
+    def _on_auto_mask_infer(self) -> None:
+        if not self._session.project:
+            return
+        if self._run_ctrl.is_running or self._frame_runner.is_running:
+            QMessageBox.information(
+                self,
+                "Computation in Progress",
+                "Wait for the computation to finish or cancel it before you start Auto Mask.",
+            )
+            return
+        try:
+            self._session.flush_annotation_to_disk()
+            # The annotation tool also fixes the mask geometry: box prompts give
+            # box masks for FCD, edge prompts keep the SAM2 contour.
+            fit_mode = self._properties.image_properties_panel.auto_mask_annotation_mode()
+            self._session.project.mask.auto_fit_mode = fit_mode
+            if fit_mode == "box":
+                self._session.project.mask.auto_box_method = "min_area_rect"
+            self._session.mark_dirty()
+            self._session.save()
+            parent = self._auto_mask_flow.candidate_run_id
+            frame_range = self._auto_mask_flow.current_reinference_range() if parent else None
+            self._auto_mask_flow.start_candidate_inference(
+                backend="sam2",
+                fit_mode=fit_mode,
+                box_method=self._session.project.mask.auto_box_method,
+                parent_run_id=parent if frame_range is not None else None,
+                frame_range=frame_range,
+            )
+        except Exception as err:
+            QMessageBox.warning(self, "Auto Mask inference", str(err))
+
+    def _on_auto_mask_accept(self) -> None:
+        try:
+            self._auto_mask_flow.accept_candidate()
+        except Exception as err:
+            QMessageBox.warning(self, "Accept Auto Mask", str(err))
+
+    def _on_auto_mask_busy_changed(self, busy: bool) -> None:
+        self._toolbar.set_running(bool(busy))
+        if busy:
+            self._status_bar.show_busy()
+        else:
+            self._status_bar.hide_progress()
+
+    def _on_auto_mask_candidate_completed(self, summary: dict) -> None:
+        self._session.reload_body_polygons()
+        self._session.save()
+        self._refresh_current_annotation_overlay()
+        self._status_bar.set_items(
+            [
+                "Auto Mask candidate",
+                str(summary.get("candidate_run_id", "")),
+                f"{summary.get('needs_review_count', 0)} frames to review",
+            ]
+        )
+
+    def _on_auto_mask_candidate_accepted(self, run_id: str) -> None:
+        self._refresh_current_annotation_overlay()
+        self._status_bar.set_items(["Auto Mask accepted", run_id])
+
+    def _set_project_mask_mode(self, mode: str) -> None:
+        if not self._session.project:
+            return
+        self._session.project.mask.mode = mode
+        self._session.mark_dirty()
+        self._session.save()
+        self._properties.image_properties_panel.set_mask_mode(mode)
+
+    def _on_auto_mask_progress(self, pct: int, label: str) -> None:
+        self._properties.image_properties_panel.set_auto_mask_progress(pct, label)
+        self._status_bar.show_progress(pct)
+        self._status_bar.set_items(["Auto Mask", label, f"{pct}%"])
+
+    def _on_auto_mask_failed(self, error: str) -> None:
+        if "cancel" in error.lower():
+            self._status_bar.set_items(["Cancelled", "Auto Mask"])
+        else:
+            self._status_bar.set_items(["Auto Mask failed", error[:80]])
+            QMessageBox.warning(self, "Auto Mask failed", error)
 
     def _on_clear_annotation(self) -> None:
-        """Clear all annotation overlays."""
+        """Clear the overlays, the ROI and the current frame's body polygon."""
         self._preview.clear_overlays()
         panel = self._properties.image_properties_panel
         panel.set_roi(0, 0, 0, 0)
         panel.set_mask_status("Not set")
-        
+        panel.set_auto_mask_status("Unset")
+
         if self._session.has_project:
             ann = self._session.annotation
             ann.roi.x = 0
             ann.roi.y = 0
             ann.roi.width = 0
             ann.roi.height = 0
-            
+
             if self._current_frame_idx >= 0:
                 fpath = self._frames[self._current_frame_idx]
                 ann.frame_polygons.pop(fpath.name, None)
-                
+
             self._session.mark_dirty()
-            
+
         self._status_bar.set_items(["Ready", "Annotations cleared"])
 
     def _on_roi_completed(self, row0: int, col0: int, h: int, w: int) -> None:
-        """ROI rectangle completed."""
         self._properties.image_properties_panel.set_roi(col0, row0, w, h)
         if self._session.has_project:
             ann = self._session.annotation
@@ -2046,86 +2655,149 @@ class MainWindow(QMainWindow):
             ann.roi.width = float(w)
             ann.roi.height = float(h)
             self._session.mark_dirty()
-            
-        self._status_bar.set_items([
-            "ROI set",
-            f"({col0}, {row0}) {w}×{h}",
-        ])
+
+        self._status_bar.set_items(
+            [
+                "ROI set",
+                f"({col0}, {row0}) {w}×{h}",
+            ]
+        )
 
     def _on_mask_completed(self, verts: list, fwd: list) -> None:
-        """Mask polygon completed."""
+        """Store a four-point body box; vertices are (row, col) in px."""
+        was_redraw = self._mask_redraw_in_progress
+        self._mask_redraw_in_progress = False
+        self._auto_mask_manual_edit_pending = was_redraw
         self._properties.image_properties_panel.set_mask_status(
-            f"4 pts, fwd=[{fwd[0]:.2f}, {fwd[1]:.2f}]"
+            f"Body Box: 4 pts, fwd=[{fwd[0]:.2f}, {fwd[1]:.2f}]"
         )
+        self._properties.image_properties_panel.set_auto_mask_status("Anchor (manual)")
         if self._session.has_project and self._current_frame_idx >= 0:
             fpath = self._frames[self._current_frame_idx]
             ann = self._session.annotation
-            
+
             from openfcd.io.annotation import PolygonData
+
             poly = PolygonData(vertices=[[float(r), float(c)] for r, c in verts], label="body")
             ann.frame_polygons[fpath.name] = [poly]
             self._session.mark_dirty()
-            
-            # Redraw to show the dilate preview if applicable
-            dilate_px = self._properties.image_properties_panel._dilate_spin.value() * ann.cell_mm * 7.27
-            self._preview.show_mask(verts, dilate_px=dilate_px)
-            
-        self._status_bar.set_items([
-            "Mask set",
-            f"4 vertices, forward=({fwd[0]:.2f}, {fwd[1]:.2f})",
-        ])
+
+            self._preview.show_mask(verts, dilate_px=self._body_padding_px())
+
+        self._status_bar.set_items(
+            [
+                "Body Box set",
+                f"4 vertices, forward=({fwd[0]:.2f}, {fwd[1]:.2f})",
+            ]
+        )
+        if was_redraw and self._auto_mask_flow.workflow.get("status") == "review_required":
+            self._apply_auto_mask_correction()
+
+    def _on_edge_completed(self, verts: list) -> None:
+        """Store a multi-point body edge polygon; vertices are (row, col) in px."""
+        was_redraw = self._mask_redraw_in_progress
+        self._mask_redraw_in_progress = False
+        self._auto_mask_manual_edit_pending = was_redraw
+        self._properties.image_properties_panel.set_mask_status(f"Body Edge: {len(verts)} pts")
+        self._properties.image_properties_panel.set_auto_mask_status("Anchor (manual)")
+        if self._session.has_project and self._current_frame_idx >= 0:
+            fpath = self._frames[self._current_frame_idx]
+            ann = self._session.annotation
+
+            from openfcd.io.annotation import PolygonData
+
+            poly = PolygonData(vertices=[[float(r), float(c)] for r, c in verts], label="body")
+            ann.frame_polygons[fpath.name] = [poly]
+            self._session.mark_dirty()
+
+            self._preview.show_mask(verts, dilate_px=self._body_padding_px())
+
+        self._status_bar.set_items(["Body Edge set", f"{len(verts)} vertices"])
+        if was_redraw and self._auto_mask_flow.workflow.get("status") == "review_required":
+            self._apply_auto_mask_correction()
+
+    def _apply_auto_mask_correction(self) -> None:
+        """Save a mask correction and re-run inference on the interval around the frame."""
+        self._auto_mask_manual_edit_pending = False
+        try:
+            self._on_auto_mask_mark("present", navigate=False)
+            self._on_auto_mask_infer()
+        except Exception as err:
+            QMessageBox.warning(self, "Auto Mask correction", str(err))
 
     def _on_dilate_changed(self, value: float) -> None:
         if self._session.has_project:
-            ann = self._session.annotation
-            ann.dilate_cells = value
+            self._session.annotation.dilate_cells = value
             self._session.mark_dirty()
-
-            # Update preview if mask exists
-            if self._current_frame_idx >= 0:
-                fpath = self._frames[self._current_frame_idx]
-                if fpath.name in ann.frame_polygons:
-                    polys = ann.frame_polygons[fpath.name]
-                    if polys and polys[0].vertices:
-                        dilate_px = value * ann.cell_mm * 7.27
-                        self._preview.show_mask(polys[0].vertices, dilate_px=dilate_px)
+            self._refresh_current_annotation_overlay()
 
     def _on_highpass_sigma_changed(self, value: float) -> None:
-        """Live-update project.process.highpass_sigma_px from the slider.
-
-        Value is applied on the next Compute This Frame — the user tweaks the
-        slider, clicks compute, and sees the effect immediately.
-        """
+        """Store the high-pass sigma (px); it applies from the next computation."""
         if self._session.has_project:
             self._session.project.process.highpass_sigma_px = float(value)
             self._session.mark_dirty()
 
     def _on_taper_alpha_changed(self, value: float) -> None:
-        """Live-update project.process.taper.alpha (0 = Moisan periodic BC)."""
+        """Store the taper alpha (0 selects the Moisan periodic decomposition)."""
         if self._session.has_project:
             self._session.project.process.taper.alpha = float(value)
+            self._properties.compute_panel._taper_alpha.setText(f"{value:g}")
             self._session.mark_dirty()
 
     def _on_edge_nan_changed(self, value: float) -> None:
-        """Live-update project.process.edge_nan_mm."""
         if self._session.has_project:
             self._session.project.process.edge_nan_mm = float(value)
+            self._properties.compute_panel._edge_nan.setText(f"{value:g}")
             self._session.mark_dirty()
 
     def _on_small_hole_fill_changed(self, value: float) -> None:
-        """Live-update project.process.small_hole_fill_radius_mm."""
         if self._session.has_project:
             self._session.project.process.small_hole_fill_radius_mm = float(value)
             self._session.mark_dirty()
 
     def _on_point_placed(self, idx: int, row: int, col: int) -> None:
-        """A single annotation point was placed — update status bar."""
         if idx < 4:
             mask_labels = {0: "FL 1/4", 1: "FR 2/4", 2: "BR 3/4", 3: "BL 4/4"}
-            label = mask_labels.get(idx, f"{idx+1}")
+            label = mask_labels.get(idx, f"{idx + 1}")
         else:
-            label = f"{idx+1}"
-        self._status_bar.set_items([
-            f"Point {label}",
-            f"({row}, {col})",
-        ])
+            label = f"Vertex {idx + 1}"
+        self._status_bar.set_items(
+            [
+                f"Point {label}",
+                f"({row}, {col})",
+            ]
+        )
+
+    # Delegating shims. Tests may build MainWindow with ``__new__``, bypassing
+    # ``__init__`` and the Qt C++ object, so the controllers are created on
+    # demand (parent-less when the window cannot act as a Qt parent).
+    def _ensure_controllers(self) -> None:
+        from PyQt6.QtCore import QObject as _Q
+
+        def _mk(cls):
+            try:
+                return cls(self)
+            except RuntimeError:
+                o = cls.__new__(cls)
+                _Q.__init__(o)
+                o._main = self
+                return o
+
+        self.__dict__.setdefault("_scene_coord", _mk(SceneCoordinator))
+        self.__dict__.setdefault("_exporter", _mk(ExportController))
+
+    def _export_current_view_png(self) -> None:
+        self._ensure_controllers()
+        self._exporter.export_current_view_png()
+
+    def _on_scene_changed(self, spec) -> None:
+        self._ensure_controllers()
+        self._scene_coord.on_scene_changed(spec)
+
+    def _on_viz_apply(self, params: dict) -> None:
+        self._ensure_controllers()
+        self._scene_coord.on_viz_apply(params)
+
+    def _persist_scene(self, spec) -> None:
+        self._ensure_controllers()
+        self._scene_coord.persist_scene(spec)

@@ -1,9 +1,4 @@
-"""Dialog showing per-segment peak-trough height bar chart + table.
-
-Triggered from the Wave Stats table when the user double-clicks the
-``Heights`` cell. Pure-presentation: read-only, no signals back into the
-session.
-"""
+"""Read-only dialog with the peak-to-trough wave heights of one segment."""
 
 from __future__ import annotations
 
@@ -24,7 +19,7 @@ from PyQt6.QtWidgets import (
 
 
 class WaveStatsDetailDialog(QDialog):
-    """Modal dialog with a peak-trough height bar chart and a numeric table."""
+    """Show peak-to-trough heights (mm) as a bar chart and a copyable table."""
 
     def __init__(
         self,
@@ -45,15 +40,12 @@ class WaveStatsDetailDialog(QDialog):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
-        title = QLabel(
-            f"Peak–trough heights ({len(arr)} pairs) for <b>{segment_label}</b>"
-        )
+        title = QLabel(f"Peak–trough heights ({len(arr)} pairs) for <b>{segment_label}</b>")
         layout.addWidget(title)
 
-        # Bar chart (matplotlib)
         try:
-            from matplotlib.figure import Figure
             from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+            from matplotlib.figure import Figure
 
             fig = Figure(figsize=(5.0, 2.6), tight_layout=True)
             ax = fig.add_subplot(111)
@@ -65,9 +57,13 @@ class WaveStatsDetailDialog(QDialog):
                 ax.set_ylabel("|η_peak − η_trough| (mm)")
             else:
                 ax.text(
-                    0.5, 0.5, "No peak–trough pairs detected",
-                    ha="center", va="center",
-                    transform=ax.transAxes, fontsize=11,
+                    0.5,
+                    0.5,
+                    "No peak–trough pairs detected",
+                    ha="center",
+                    va="center",
+                    transform=ax.transAxes,
+                    fontsize=11,
                 )
                 ax.set_axis_off()
             canvas = FigureCanvasQTAgg(fig)
@@ -76,7 +72,6 @@ class WaveStatsDetailDialog(QDialog):
         except Exception:
             layout.addWidget(QLabel("matplotlib not available"))
 
-        # Table
         self._table = QTableWidget(arr.size, 2, self)
         self._table.setHorizontalHeaderLabels(["#", "height (mm)"])
         self._table.verticalHeader().setVisible(False)
@@ -89,7 +84,6 @@ class WaveStatsDetailDialog(QDialog):
             self._table.setItem(row, 1, v_item)
         layout.addWidget(self._table, 2)
 
-        # Buttons
         buttons = QHBoxLayout()
         self._btn_copy = QPushButton("Copy to Clipboard")
         self._btn_copy.clicked.connect(self._on_copy)

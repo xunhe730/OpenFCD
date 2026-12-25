@@ -1,4 +1,5 @@
 """Test that scenes auto-refresh and get missing-frame badges after a new Run."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,9 +7,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from openfcd.io.store import FileSessionStore
-from openfcd.io.scene import SceneSpec, SceneType
 from openfcd.io.result import HDF5ResultStore
+from openfcd.io.scene import SceneSpec, SceneType
+from openfcd.io.store import FileSessionStore
 
 
 def _make_store(tmp: Path) -> FileSessionStore:
@@ -27,11 +28,13 @@ def _write_run(project_path: Path, run_id: str, frame_ids: list[int]) -> None:
 def test_refresh_scenes_binds_run_id(tmp_path):
     """Scenes with run_id=None get bound to the new run after refresh."""
     store = _make_store(tmp_path)
-    spec = SceneSpec(id="s1", name="η", type=SceneType.ETA_MAP,
-                     frame_indices=[0, 1, 2], run_id=None)
+    spec = SceneSpec(
+        id="s1", name="η", type=SceneType.ETA_MAP, frame_indices=[0, 1, 2], run_id=None
+    )
     store.add_scene(spec)
 
     from openfcd.gui.controllers.session_controller import SessionController
+
     ctrl = SessionController()
     ctrl._store = store
 
@@ -42,11 +45,13 @@ def test_refresh_scenes_binds_run_id(tmp_path):
 def test_refresh_scenes_preserves_pinned_run_id(tmp_path):
     """Scenes with an explicit run_id are not overwritten."""
     store = _make_store(tmp_path)
-    spec = SceneSpec(id="s1", name="η", type=SceneType.ETA_MAP,
-                     frame_indices=[0, 1], run_id="run-old")
+    spec = SceneSpec(
+        id="s1", name="η", type=SceneType.ETA_MAP, frame_indices=[0, 1], run_id="run-old"
+    )
     store.add_scene(spec)
 
     from openfcd.gui.controllers.session_controller import SessionController
+
     ctrl = SessionController()
     ctrl._store = store
 
@@ -57,6 +62,7 @@ def test_refresh_scenes_preserves_pinned_run_id(tmp_path):
 def test_missing_counts_detected(tmp_path):
     """_compute_missing_counts returns correct missing count when a frame is absent."""
     import os
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")
 
@@ -71,8 +77,7 @@ def test_missing_counts_detected(tmp_path):
     store.close()
     assert available == {0, 1}
 
-    spec = SceneSpec(id="s1", name="t", type=SceneType.ETA_MAP,
-                     frame_indices=[0, 1, 2])
+    spec = SceneSpec(id="s1", name="t", type=SceneType.ETA_MAP, frame_indices=[0, 1, 2])
     missing = sum(1 for idx in spec.frame_indices if idx not in available)
     assert missing == 1
 
@@ -80,10 +85,12 @@ def test_missing_counts_detected(tmp_path):
 def test_populate_scenes_shows_badge(tmp_path):
     """populate_scenes labels a node with '[1/3 missing]' when missing_counts set."""
     import os
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")
     from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
+
+    _qapp = QApplication.instance() or QApplication([])
 
     from openfcd.gui.panels.sim_tree import SimTree
     from openfcd.io.scene import SceneSpec, SceneType
@@ -100,10 +107,12 @@ def test_populate_scenes_shows_badge(tmp_path):
 def test_populate_scenes_no_badge_when_none_missing(tmp_path):
     """populate_scenes shows plain name when no frames are missing."""
     import os
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")
     from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
+
+    _qapp = QApplication.instance() or QApplication([])
 
     from openfcd.gui.panels.sim_tree import SimTree
     from openfcd.io.scene import SceneSpec, SceneType

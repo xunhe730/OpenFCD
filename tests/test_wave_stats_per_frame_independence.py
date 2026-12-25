@@ -1,8 +1,9 @@
-"""Per-frame independence of wave_stats segments (v3).
+"""Per-frame independence of wave_stats segments.
 
 Adding a segment on frame A must not affect frame B; switching back to A
 must show the original segment list.
 """
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -20,13 +21,13 @@ from openfcd.io.annotation import (
     WaveStatsConfig,
 )
 
-
 FRAME_A = 100
 FRAME_B = 200
 
 
 def _make_view(qapp):
     from openfcd.gui.scenes.profile_scene import ProfileSceneView
+
     view = ProfileSceneView()
     pl = ProfileLineData(start=(50.0, 0.0), end=(50.0, 299.0))
     view._annotation = AnnotationSchema(
@@ -111,12 +112,11 @@ def test_copy_previous_frame(qapp):
 
 
 def test_slider_handler_resyncs_table_rows(qapp):
-    """Regression: user-driven slider changes (``_on_slider_moved`` /
-    ``_on_slider``) only update ``_current_frame_pos`` and request a debounced
+    """Regression: user-driven slider changes (``_on_slider_moved``)
+    only update ``_current_frame_pos`` and request a debounced
     render. The table panel's row list must end up reflecting the destination
-    frame's segments — earlier this only worked through the programmatic
-    ``_set_frame_pos`` path, so dragging the slider left the table showing the
-    previous frame's row entries while overlays/stats were correctly empty.
+    frame's segments, not only when the frame changes through the programmatic
+    ``_set_frame_pos`` path.
     """
     view = _make_view(qapp)
 
@@ -132,7 +132,7 @@ def test_slider_handler_resyncs_table_rows(qapp):
     assert view._table_panel._segments() == []
 
     # Drag back to A; rows must reappear.
-    view._on_slider(0)
+    view._on_slider_moved(0)
     view._render_timer.stop()
     view._do_render()
     assert len(view._table_panel._segments()) == 1

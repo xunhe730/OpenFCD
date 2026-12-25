@@ -36,7 +36,7 @@ def test_suppress_nonphysical_eta_filaments_handles_diagonal_artifact() -> None:
     for offset in range(18, 92):
         row = offset
         col = int(0.7 * offset) + 18
-        eta[max(0, row - 1):min(size, row + 2), max(0, col - 1):min(size, col + 2)] += 2.5
+        eta[max(0, row - 1) : min(size, row + 2), max(0, col - 1) : min(size, col + 2)] += 2.5
 
     low_signal = np.zeros_like(eta, dtype=bool)
     low_signal[88:120, 62:94] = True
@@ -53,8 +53,8 @@ def test_suppress_nonphysical_eta_filaments_repairs_anchored_glint_dipole() -> N
     y, x = np.mgrid[0:size, 0:size]
     wave = np.sin(np.hypot(x - 90, y - 90) / 7.0)
     eta = wave.copy()
-    pos = (x - 102) ** 2 + (y - 88) ** 2 <= 3 ** 2
-    neg = (x - 110) ** 2 + (y - 92) ** 2 <= 3 ** 2
+    pos = (x - 102) ** 2 + (y - 88) ** 2 <= 3**2
+    neg = (x - 110) ** 2 + (y - 92) ** 2 <= 3**2
     eta[pos] += 5.0
     eta[neg] -= 5.0
 
@@ -77,8 +77,8 @@ def test_suppress_nonphysical_eta_filaments_leaves_unanchored_dipole() -> None:
     size = 180
     y, x = np.mgrid[0:size, 0:size]
     eta = np.sin(np.hypot(x - 90, y - 90) / 7.0)
-    pos = (x - 102) ** 2 + (y - 88) ** 2 <= 3 ** 2
-    neg = (x - 110) ** 2 + (y - 92) ** 2 <= 3 ** 2
+    pos = (x - 102) ** 2 + (y - 88) ** 2 <= 3**2
+    neg = (x - 110) ** 2 + (y - 92) ** 2 <= 3**2
     eta[pos] += 5.0
     eta[neg] -= 5.0
 
@@ -95,8 +95,8 @@ def test_eta_confidence_mask_repairs_finite_phase_glint_dipole() -> None:
     y, x = np.mgrid[0:size, 0:size]
     wave = np.sin(np.hypot(x - 92, y - 88) / 8.0)
     eta = wave.copy()
-    pos = (x - 102) ** 2 + (y - 84) ** 2 <= 4 ** 2
-    neg = (x - 113) ** 2 + (y - 91) ** 2 <= 4 ** 2
+    pos = (x - 102) ** 2 + (y - 84) ** 2 <= 4**2
+    neg = (x - 113) ** 2 + (y - 91) ** 2 <= 4**2
     eta[pos] += 6.0
     eta[neg] -= 6.0
 
@@ -145,8 +145,8 @@ def test_eta_confidence_mask_repairs_robot_boundary_dipole() -> None:
     occlusion[75:115, 78:112] = True
     eta[occlusion] = np.nan
 
-    pos = ((x - 95) ** 2 + (y - 68) ** 2) <= 4 ** 2
-    neg = ((x - 106) ** 2 + (y - 70) ** 2) <= 4 ** 2
+    pos = ((x - 95) ** 2 + (y - 68) ** 2) <= 4**2
+    neg = ((x - 106) ** 2 + (y - 70) ** 2) <= 4**2
     eta[pos] += 5.5
     eta[neg] -= 5.5
 
@@ -171,7 +171,7 @@ def test_fill_small_eta_holes_repairs_round_holes() -> None:
     size = 96
     y, x = np.mgrid[0:size, 0:size]
     eta = 0.02 * x + 0.03 * y
-    hole = (x - 48) ** 2 + (y - 42) ** 2 <= 3 ** 2
+    hole = (x - 48) ** 2 + (y - 42) ** 2 <= 3**2
     expected = eta.copy()
     eta[hole] = np.nan
 
@@ -255,3 +255,21 @@ def test_poisson_residual_diagnostics_flags_inconsistent_slopes() -> None:
 
     assert float(diag["poisson_residual_rms"]) > 0.02
     assert np.nanmax(np.abs(diag["curl_inconsistency"])) > 0.005
+
+
+def test_poisson_diagnostics_excludes_invalid_occlusion_slopes() -> None:
+    """A curl artefact inside an excluded body region cannot fail valid water."""
+    size = 24
+    eta = np.zeros((size, size), dtype=np.float64)
+    sx = np.zeros_like(eta)
+    sy = np.zeros_like(eta)
+    valid = np.ones_like(eta, dtype=bool)
+    valid[8:16, 8:16] = False
+    eta[~valid] = np.nan
+    sy[8:16, 8:16] = np.arange(8, dtype=np.float64)[None, :]
+
+    diag = poisson_residual_diagnostics(eta, sx, sy, px_per_mm=10.0, valid_mask=valid)
+
+    curl = np.asarray(diag["curl_inconsistency"])
+    assert np.isnan(curl[8:16, 8:16]).all()
+    assert np.nanmax(np.abs(curl)) < 1e-12

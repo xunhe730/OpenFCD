@@ -1,17 +1,19 @@
 from __future__ import annotations
-import json
+
+import math
+
 import pytest
 from pydantic import ValidationError
 
-from openfcd.io.project import (
-    ProjectModel,
-    GeometryConfig,
-    OpticalStack,
-    OpticalLayer,
-    DataConfig,
-)
-from openfcd.io.annotation import AnnotationSchema, load, save, validate
 from openfcd.geometry.optical import OpticalGeometry
+from openfcd.io.annotation import AnnotationSchema, load, save, validate
+from openfcd.io.project import (
+    DataConfig,
+    GeometryConfig,
+    OpticalLayer,
+    OpticalStack,
+    ProjectModel,
+)
 
 
 def _make_project() -> ProjectModel:
@@ -53,6 +55,39 @@ def test_project_yaml_roundtrip(tmp_path):
     assert len(expected) == 15
     for field in expected:
         assert getattr(loaded, field) == getattr(p, field)
+
+
+def test_project_yaml_load_preserves_reference_candidate_graph(tmp_path):
+    p = _make_project()
+    p.reference.active_id = "candidate-a"
+    p.reference.candidates = [
+        {
+            "id": "candidate-a",
+            "label": "full sequence",
+            "kind": "masked_mean_reconstructed",
+            "artifacts": {"array": "references/candidate-a/reference.npy"},
+            "graph": {
+                "nodes": [
+                    {"kind": "sources", "selection": "all", "count": 2},
+                    {
+                        "kind": "masked_stream_mean",
+                        "sources": [
+                            {"name": "frame_000000.png", "sha256": "a" * 64},
+                            {"name": "frame_000001.png", "sha256": "b" * 64},
+                        ],
+                    },
+                ],
+            },
+        }
+    ]
+    yaml_path = tmp_path / "project.yaml"
+    p.to_yaml(yaml_path)
+
+    loaded = ProjectModel.from_yaml(yaml_path)
+
+    candidate = loaded.reference.candidates[0]
+    assert candidate["id"] == "candidate-a"
+    assert candidate["graph"]["nodes"][1]["sources"][1]["sha256"] == "b" * 64
 
 
 def test_project_missing_required_fields():
@@ -122,13 +157,35 @@ def test_optical_geometry_known_values():
     og = OpticalGeometry(geo)
     n_top = 1.33
     expected_alpha = 1.0 - 1.0 / n_top
-    expected_h = 4.0 * 1.5 / n_top + 10.0 * 1.33 / n_top
+    expected_h = 10.0 + 4.0 * n_top / 1.5  # Moisy et al. 2009, Eq. 14
     expected_K = 1.0 / (expected_alpha * expected_h)
     assert og.alpha == pytest.approx(expected_alpha)
     assert og.h_p_eff_mm == pytest.approx(expected_h)
     assert og.K_per_mm == pytest.approx(expected_K)
     assert og.pattern_period_mm == 0.5
     assert geo.checker_cell_mm == 0.5
+
+
+def test_optical_geometry_matches_snell_ray_trace():
+    """Trace a vertical ray through a tilted surface and flat layers, without the small-angle formula."""
+    water, plate, slope = (10.0, 1.333), (4.0, 1.49), 1e-3
+    og = OpticalGeometry(
+        GeometryConfig(
+            pattern_period_mm=1.0,
+            optical_stack=OpticalStack(
+                preset="custom",
+                layers=[
+                    OpticalLayer(thickness_mm=plate[0], medium="acrylic", n=plate[1]),
+                    OpticalLayer(thickness_mm=water[0], medium="water", n=water[1]),
+                ],
+            ),
+        )
+    )
+    tilt = math.atan(slope)
+    in_water = tilt - math.asin(math.sin(tilt) / water[1])
+    in_plate = math.asin(water[1] * math.sin(in_water) / plate[1])
+    shift = water[0] * math.tan(in_water) + plate[0] * math.tan(in_plate)
+    assert og.alpha * og.h_p_eff_mm * slope == pytest.approx(shift, rel=1e-5)
 
 
 def test_optical_geometry_empty_layers():

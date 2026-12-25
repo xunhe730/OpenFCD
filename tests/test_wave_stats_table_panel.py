@@ -1,4 +1,4 @@
-"""Tests for openfcd/gui/panels/wave_stats_table.py (v2)."""
+"""Tests for openfcd/gui/panels/wave_stats_table.py."""
 
 from __future__ import annotations
 
@@ -6,18 +6,17 @@ import pytest
 
 PyQt6 = pytest.importorskip("PyQt6")
 
-from openfcd.io.annotation import (
-    AnnotationSchema,
-    WaveSegment,
-    WaveStatsConfig,
-)
 from openfcd.gui.panels.wave_stats_table import (
     COL_LABEL,
     COL_S_HI,
     COL_S_LO,
     WaveStatsTablePanel,
 )
-
+from openfcd.io.annotation import (
+    AnnotationSchema,
+    WaveSegment,
+    WaveStatsConfig,
+)
 
 _FRAME = 7
 
@@ -27,9 +26,7 @@ def _make_annotation(segments: list[WaveSegment] | None = None) -> AnnotationSch
         WaveSegment(s_lo_mm=0.0, s_hi_mm=10.0, label="A"),
         WaveSegment(s_lo_mm=10.0, s_hi_mm=20.0, label="B", color="#ff0000", visible=False),
     ]
-    return AnnotationSchema(
-        wave_stats=WaveStatsConfig(segments_by_frame={str(_FRAME): segs})
-    )
+    return AnnotationSchema(wave_stats=WaveStatsConfig(segments_by_frame={str(_FRAME): segs}))
 
 
 def _bind(panel: WaveStatsTablePanel, ann: AnnotationSchema, frame: int = _FRAME):
@@ -149,3 +146,15 @@ def test_copy_previous_frame_disabled_when_no_prev(qapp):
     _bind(panel, _make_annotation())
     panel.set_previous_frame_has_segments(False)
     assert not panel._btn_copy_prev.isEnabled()
+
+
+@pytest.mark.parametrize("text", ["inf", "nan", "abc"])
+def test_bound_that_is_not_a_finite_number_is_rejected(qapp, text):
+    panel = WaveStatsTablePanel()
+    _bind(panel, _make_annotation())
+    captured: list = []
+    panel.segmentEdited.connect(lambda i, s: captured.append((i, s)))
+    before = panel._table.item(0, COL_S_HI).text()
+    panel._table.item(0, COL_S_HI).setText(text)
+    assert not captured
+    assert panel._table.item(0, COL_S_HI).text() == before

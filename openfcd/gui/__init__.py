@@ -1,4 +1,4 @@
-"""OpenFCD — Graphical User Interface (PyQt6)."""
+"""PyQt6 graphical user interface for OpenFCD."""
 
 from openfcd.gui.app import main
 

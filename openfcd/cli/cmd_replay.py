@@ -1,4 +1,5 @@
-"""`openfcd replay` — replay a previous run's results."""
+"""Implementation of the ``openfcd replay`` command."""
+
 from __future__ import annotations
 
 import json
@@ -12,11 +13,14 @@ from openfcd.io.store import FileSessionStore
 
 
 def _profile_replay_context(store, result_store, requested_run: str):
-    """Build deterministic ProfileComposite context for CLI replay."""
-    from openfcd.core.profile_composite import (
+    """Build the profile figure context from the first usable Profile scene of a run.
+
+    Return a degraded context that states the reason when no scene qualifies.
+    """
+    from openfcd.core.profile import (
         build_profile_composite_context,
-        resolve_spatial_calibration,
         resolve_body_polygon,
+        resolve_spatial_calibration,
     )
     from openfcd.io.scene import SceneType
 
@@ -79,13 +83,13 @@ def _profile_replay_context(store, result_store, requested_run: str):
 
 
 def replay_cmd(
-    project_path: Path = typer.Argument(..., help="Path to .ofcd project directory"),
-    run: str | None = typer.Option(None, help="Run ID (default: latest)"),
-    figure: str | None = typer.Option(None, help="Figure ID to render (eta_heatmap, etc.)"),
-    output: Path | None = typer.Option(None, "--output", "-o", help="Figure output path"),
-    json_output: bool = typer.Option(False, "--json", help="Output results as JSON"),
+    project_path: Path,
+    run: str | None = None,
+    figure: str | None = None,
+    output: Path | None = None,
+    json_output: bool = False,
 ) -> None:
-    """Replay a previous run's results (no recomputation)."""
+    """Print a summary of a stored run, or render one of its figures."""
     store = FileSessionStore.open(project_path)
     runs = store.list_runs()
 
@@ -94,9 +98,12 @@ def replay_cmd(
         store.close()
         raise typer.Exit(code=1)
 
-    # Resolve run_id: explicit or latest
     if run is None:
-        run_id = runs[-1]["run_id"]
+        run_id = store.latest_run_id()
+        if run_id is None:
+            typer.echo("No run has results.", err=True)
+            store.close()
+            raise typer.Exit(code=1)
     else:
         run_ids = {r["run_id"] for r in runs}
         if run not in run_ids:
@@ -128,7 +135,8 @@ def replay_cmd(
                     "status": result_store.batch_status(batch),
                 }
                 summary["batches"].append(batch_info)
-            typer.echo(json.dumps(summary, indent=2))
+            # The attributes are NumPy scalars.
+            typer.echo(json.dumps(summary, indent=2, default=lambda value: value.tolist()))
         elif figure is not None:
             if figure not in FIGURE_IDS:
                 typer.echo(
@@ -137,9 +145,12 @@ def replay_cmd(
                 )
                 raise typer.Exit(code=1)
             import importlib
+
             from openfcd.core.figures import RENDERERS
 
-            importlib.import_module("openfcd.gui.renderers")  # registers built-in matplotlib renderers
+            importlib.import_module(
+                "openfcd.gui.renderers"
+            )  # registers built-in matplotlib renderers
             renderer = RENDERERS.get(figure)
             if renderer is None:
                 typer.echo(f"No renderer registered for figure '{figure}'.", err=True)
@@ -149,12 +160,17 @@ def replay_cmd(
                 raise typer.Exit(code=1)
             out_path = output or (store._dir / "exports" / f"{run_id}_{figure}.png")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            if figure == "wavelength_profile":
-                viz = _profile_replay_context(store, result_store, run_id)
-                fig = renderer.render(result_store, "default", viz)
-            else:
-                from types import SimpleNamespace
-                fig = renderer.render(result_store, batches[0], SimpleNamespace())
+            try:
+                if figure == "wavelength_profile":
+                    viz = _profile_replay_context(store, result_store, run_id)
+                    fig = renderer.render(result_store, "default", viz)
+                else:
+                    from types import SimpleNamespace
+
+                    fig = renderer.render(result_store, batches[0], SimpleNamespace())
+            except (KeyError, ValueError) as exc:
+                typer.echo(f"Cannot draw {figure}: {exc}", err=True)
+                raise typer.Exit(code=1) from exc
             fig.savefig(out_path, bbox_inches="tight")
             typer.echo(f"[replay] Wrote {out_path}")
         else:

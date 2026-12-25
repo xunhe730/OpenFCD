@@ -1,16 +1,18 @@
-"""Central view-routing contract for MainWindow.
+"""Route project-tree node keys to handlers that update the central view."""
 
-Each node key from SimTree is mapped to a handler function that
-receives the QStackedWidget and a context dict. Handlers are
-registered at MainWindow.__init__ time; _on_node_selected becomes
-a one-line delegate call.
-"""
 from __future__ import annotations
-from typing import Callable
+
+from collections.abc import Callable
+
 from PyQt6.QtWidgets import QStackedWidget
 
 
 class ViewRouter:
+    """Dispatch a node key to its handler, called as ``handler(stack, ctx)``.
+
+    Keys are case-insensitive. Unregistered keys go to the default handler.
+    """
+
     def __init__(self, stack: QStackedWidget) -> None:
         self._stack = stack
         self._handlers: dict[str, Callable[[QStackedWidget, dict], None]] = {}

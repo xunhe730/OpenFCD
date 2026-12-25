@@ -4,14 +4,16 @@ Covers:
 - ImagePickerDialog skipped when reference.source is already set (re-open)
 - ImagePickerDialog shown for fresh project (no reference.source)
 - Stale last_run_id self-heal (missing results.h5 cleared and saved)
-- eta_mean loaded on re-open when last_run_id points to valid results.h5
+- Run pointer restored on re-open; eta_mean is read only when results are loaded
 - Graceful no-op when project has no runs
 - Re-import Frames action blocked with QMessageBox.warning when run is active
 """
+
 from __future__ import annotations
 
 # Must be set before any PyQt6 import so the offscreen platform is available.
 import os
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import json
@@ -19,18 +21,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
-import pytest
+from PyQt6.QtWidgets import QApplication, QDialog
 
-from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
-
-from openfcd.io.store import FileSessionStore
 from openfcd.io.result import HDF5ResultStore
+from openfcd.io.store import FileSessionStore
 
-# ---------------------------------------------------------------------------
-# Module-level QApplication — MUST stay referenced for the full module lifetime
+# Module-level QApplication — must stay referenced for the full module lifetime
 # so Qt does not SIGABRT when creating QMainWindow.
-# ---------------------------------------------------------------------------
-_QT_APP: "QApplication | None" = None
+_QT_APP: QApplication | None = None
 
 
 def _ensure_app() -> QApplication:
@@ -40,9 +38,8 @@ def _ensure_app() -> QApplication:
     return _QT_APP
 
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
+
 
 def _make_project(tmp_path: Path, name: str = "test_proj") -> tuple[Path, FileSessionStore]:
     """Create a minimal .ofcd project; return (project_dir, store)."""
@@ -55,6 +52,7 @@ def _make_results_h5(
     project_dir: Path,
     run_id: str,
     eta_shape: tuple[int, int] = (8, 10),
+    frame_ids: list[int] | None = None,
 ) -> Path:
     """Write a minimal results.h5 with eta_mean for the given run_id."""
     run_dir = project_dir / "runs" / run_id
@@ -62,6 +60,13 @@ def _make_results_h5(
     results_path = run_dir / "results.h5"
     eta = np.zeros(eta_shape, dtype=np.float64)
     rs = HDF5ResultStore.open(results_path, "w")
+    for frame_id in frame_ids or []:
+        rs.write_frame(
+            "default",
+            int(frame_id),
+            np.full(eta_shape, frame_id, dtype=np.float64),
+            {"status": "ok"},
+        )
     rs.write_batch("batch_0", data={"eta_mean": eta}, meta={"status": "ok"})
     rs.close()
     return results_path
@@ -71,15 +76,15 @@ def _make_mainwindow():
     """Instantiate MainWindow; keeps the QApplication reference alive."""
     _ensure_app()  # creates and pins _QT_APP if not already done
     from openfcd.gui.mainwindow import MainWindow
+
     return MainWindow()
 
 
-# ---------------------------------------------------------------------------
 # Picker skip / show on re-open
-# ---------------------------------------------------------------------------
+
 
 def test_reopen_skips_image_picker_when_reference_set(monkeypatch, tmp_path) -> None:
-    """Opening a project with reference.source already set must NOT construct ImagePickerDialog."""
+    """Opening a project with reference.source already set must not construct ImagePickerDialog."""
     project_dir, store = _make_project(tmp_path, "skip_picker")
     proj = store.project
     proj.data.frames_dir = str(tmp_path / "frames")
@@ -104,11 +109,13 @@ def test_reopen_skips_image_picker_when_reference_set(monkeypatch, tmp_path) -> 
     mw = _make_mainwindow()
     mw._session.open_project(str(project_dir))
 
-    assert len(picker_inits) == 0, "ImagePickerDialog was created despite reference.source being set"
+    assert len(picker_inits) == 0, (
+        "ImagePickerDialog was created despite reference.source being set"
+    )
 
 
 def test_reopen_shows_picker_for_new_project(monkeypatch, tmp_path) -> None:
-    """Opening a fresh project (no reference.source) MUST construct ImagePickerDialog."""
+    """Opening a fresh project (no reference.source) must construct ImagePickerDialog."""
     project_dir, store = _make_project(tmp_path, "show_picker")
     proj = store.project
     proj.data.frames_dir = str(tmp_path / "frames")
@@ -133,11 +140,10 @@ def test_reopen_shows_picker_for_new_project(monkeypatch, tmp_path) -> None:
             self.auto_ref_enabled = False
             self.auto_ref_reducer = "mean"
 
-        def run_dialog(self) -> "QDialog.DialogCode":
+        def run_dialog(self) -> QDialog.DialogCode:
             return QDialog.DialogCode.Rejected
 
-        # mainwindow calls picker.exec() — alias to run_dialog avoids the
-        # Write-hook false-positive that flags bare `.exec(` patterns.
+        # MainWindow calls picker.exec().
         exec = run_dialog  # type: ignore[assignment]
 
     monkeypatch.setattr(picker_mod, "ImagePickerDialog", _FakePicker)
@@ -148,21 +154,20 @@ def test_reopen_shows_picker_for_new_project(monkeypatch, tmp_path) -> None:
     assert len(init_calls) > 0, "ImagePickerDialog was NOT shown for a fresh project"
 
 
-# ---------------------------------------------------------------------------
 # Stale last_run_id self-heal
-# ---------------------------------------------------------------------------
+
 
 def test_stale_last_run_id_self_heal(monkeypatch, tmp_path) -> None:
     """If last_run_id points to a missing results.h5, clear it and save — no error raised."""
     project_dir, store = _make_project(tmp_path, "selfheal")
     store._last_run_id = "ghost-run"
     store.save()
-    # Deliberately do NOT create runs/ghost-run/results.h5
+    # Deliberately do not create runs/ghost-run/results.h5
 
     monkeypatch.setattr("openfcd.io.image.scan_frames", lambda *a, **kw: [])
 
     mw = _make_mainwindow()
-    mw._session.open_project(str(project_dir))   # must not raise
+    mw._session.open_project(str(project_dir))  # must not raise
 
     # In-memory state cleared
     assert mw._session.last_run_id is None
@@ -172,12 +177,11 @@ def test_stale_last_run_id_self_heal(monkeypatch, tmp_path) -> None:
     assert session_json.get("ui_state", {}).get("last_run_id") is None
 
 
-# ---------------------------------------------------------------------------
-# eta_mean auto-restore
-# ---------------------------------------------------------------------------
+# run pointer auto-restore
 
-def test_eta_mean_loaded_on_reopen(monkeypatch, tmp_path) -> None:
-    """Re-opening a project with a completed run loads eta_mean into _run_eta_mean."""
+
+def test_run_pointer_restored_on_reopen_without_eager_eta_mean(monkeypatch, tmp_path) -> None:
+    """Re-opening a completed run restores the pointer without reading eta_mean."""
     project_dir, store = _make_project(tmp_path, "with_run")
     eta_shape = (8, 10)
     _make_results_h5(project_dir, "r1", eta_shape)
@@ -189,7 +193,59 @@ def test_eta_mean_loaded_on_reopen(monkeypatch, tmp_path) -> None:
     mw = _make_mainwindow()
     mw._session.open_project(str(project_dir))
 
-    assert mw._run_eta_mean is not None, "_run_eta_mean should be loaded from results.h5"
+    assert mw._session.last_run_id == "r1"
+    assert mw._run_eta_mean is None
+
+    mw._load_run_results("r1")
+    assert mw._run_eta_mean is not None
+    assert mw._run_eta_mean.shape == eta_shape
+
+
+def test_reopen_completed_run_without_scenes_adds_default_result_scenes(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A valid CLI run with no scenes should still expose result entry points."""
+    project_dir, store = _make_project(tmp_path, "with_run_no_scenes")
+    _make_results_h5(project_dir, "r1", frame_ids=[0, 2, 4])
+    store._last_run_id = "r1"
+    store.save()
+
+    monkeypatch.setattr("openfcd.io.image.scan_frames", lambda *a, **kw: [])
+
+    mw = _make_mainwindow()
+    mw._session.open_project(str(project_dir))
+
+    scenes = mw._session.scenes
+    assert [s.id for s in scenes] == ["sample-eta-r1", "auto-eta-map", "auto-rms-map"]
+    assert [s.type.value for s in scenes] == ["eta_map", "eta_map", "rms"]
+    assert all(s.run_id == "r1" for s in scenes)
+    assert all(s.frame_indices == [0, 2, 4] for s in scenes)
+    assert mw._run_eta_mean is None
+    assert (project_dir / "scenes" / "sample-eta-r1.json").exists()
+    assert (project_dir / "scenes" / "auto-eta-map.json").exists()
+    assert (project_dir / "scenes" / "auto-rms-map.json").exists()
+
+
+def test_latest_run_restored_when_cli_did_not_persist_last_run(monkeypatch, tmp_path) -> None:
+    """Results with no session pointer are recovered without reading eta arrays."""
+    project_dir, store = _make_project(tmp_path, "legacy_cli_run")
+    eta_shape = (8, 10)
+    _make_results_h5(project_dir, "pku-batch", eta_shape)
+    store.record_run("pku-batch", {"status": "success"})
+    store.last_run_id = None
+    store.save()
+
+    monkeypatch.setattr("openfcd.io.image.scan_frames", lambda *a, **kw: [])
+
+    mw = _make_mainwindow()
+    mw._session.open_project(str(project_dir))
+
+    assert mw._session.last_run_id == "pku-batch"
+    assert mw._run_eta_mean is None
+
+    mw._load_run_results("pku-batch")
+    assert mw._run_eta_mean is not None
     assert mw._run_eta_mean.shape == eta_shape
 
 
@@ -201,17 +257,16 @@ def test_no_run_graceful(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("openfcd.io.image.scan_frames", lambda *a, **kw: [])
 
     mw = _make_mainwindow()
-    mw._session.open_project(str(project_dir))   # must not raise
+    mw._session.open_project(str(project_dir))  # must not raise
 
     assert mw._run_eta_mean is None
 
 
-# ---------------------------------------------------------------------------
 # Re-import blocked during active run
-# ---------------------------------------------------------------------------
+
 
 def test_reimport_blocked_during_run(monkeypatch, tmp_path) -> None:
-    """_on_reimport_frames shows QMessageBox.warning and does NOT open picker when run active."""
+    """_on_reimport_frames shows QMessageBox.warning and does not open the picker when run active."""
     project_dir, store = _make_project(tmp_path, "blocked")
     proj = store.project
     proj.reference.source = "frame_0001.jpg"
@@ -237,7 +292,7 @@ def test_reimport_blocked_during_run(monkeypatch, tmp_path) -> None:
         staticmethod(lambda *args, **kwargs: warning_calls.append(args)),
     )
 
-    # Picker must NOT be shown
+    # Picker must not be shown
     picker_inits: list[bool] = []
     import openfcd.gui.dialogs.image_picker as picker_mod
 

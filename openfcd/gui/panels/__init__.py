@@ -1,7 +1,6 @@
-"""Panels __init__ — re-export panel widgets."""
+"""Panels of the main window."""
 
-from openfcd.gui.panels.sim_tree import SimTree
-from openfcd.gui.panels.scene_tabs import SceneTabs
 from openfcd.gui.panels.properties import PropertiesPanel
+from openfcd.gui.panels.sim_tree import SimTree
 
-__all__ = ["SimTree", "SceneTabs", "PropertiesPanel"]
+__all__ = ["SimTree", "PropertiesPanel"]

@@ -1,14 +1,15 @@
-"""Race reproducer for ProfileSceneView render state machine.
+"""Race test for the ProfileSceneView render state machine.
 
 Simulates burst slider moves + resize events interleaved, then asserts:
 1. No timer-triggered rendering→rendering consecutive transitions in the log
    (only the dirty-during-rendering branch is allowed).
 2. len(view._fig.axes) ≤ 4 — no orphan axis accumulation.
-3. __show_chart call count ≤ ⌈(burst + resize) / 2⌉ (coalesce evidence for AC-2).
+3. __show_chart call count ≤ ⌈(burst + resize) / 2⌉ (renders are coalesced).
 
-Uses pytestqt (qtbot) if available; falls back to QApplication.processEvents()
-so the test always either passes or skips cleanly — never errors.
+Events are pumped with QApplication.processEvents(); the module is skipped when
+PyQt6 is missing.
 """
+
 from __future__ import annotations
 
 import math
@@ -33,6 +34,7 @@ def qapp():
 def _wait(ms: int) -> None:
     """Process Qt events for approximately `ms` milliseconds."""
     import time
+
     from PyQt6.QtWidgets import QApplication
 
     deadline = time.monotonic() + ms / 1000.0
@@ -93,7 +95,7 @@ def test_burst_slider_resize_coalesces(qapp):
     if view._render_state == "scheduled":
         _flush_render(view)
 
-    # ── Assertion 1: no timer-triggered rendering→rendering re-entry ──────
+    # Assertion 1: no timer-triggered rendering→rendering re-entry
     log = list(view._render_state_log)
     bad_transitions = []
     for i in range(len(log) - 1):
@@ -105,12 +107,11 @@ def test_burst_slider_resize_coalesces(qapp):
             if f_next == "rendering" and trig_next == "do_render_dispatch":
                 bad_transitions.append((log[i], log[i + 1]))
 
-    assert not bad_transitions, (
-        "Found timer-triggered rendering→rendering re-entry:\n"
-        + "\n".join(str(t) for t in bad_transitions)
+    assert not bad_transitions, "Found timer-triggered rendering→rendering re-entry:\n" + "\n".join(
+        str(t) for t in bad_transitions
     )
 
-    # ── Assertion 2: axis count bounded (no orphan accumulation) ─────────
+    # Assertion 2: axis count bounded (no orphan accumulation)
     if view._fig is not None:
         n_axes = len(view._fig.axes)
         assert n_axes <= 4, (
@@ -118,7 +119,7 @@ def test_burst_slider_resize_coalesces(qapp):
             f"(expected ≤ 4 for composite figure)"
         )
 
-    # ── Assertion 3: coalesce evidence — call count ≤ ⌈events / 2⌉ ──────
+    # Assertion 3: coalescing — call count ≤ ⌈events / 2⌉
     max_allowed = math.ceil(TOTAL_EVENTS / 2)
     assert call_count[0] <= max_allowed, (
         f"__show_chart called {call_count[0]}× for {TOTAL_EVENTS} events; "

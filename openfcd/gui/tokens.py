@@ -1,11 +1,23 @@
+"""Theme colors, fonts and corner radii.
+
+Color names are module globals that ``set_dark_mode`` rebinds, so read them as
+``tokens.NAME`` at the time of use.
+"""
+
+from types import MethodType
+
 from PyQt6.QtCore import QObject, pyqtSignal
+
 
 class _ThemeSignals(QObject):
     changed = pyqtSignal()
 
+
 _signals = _ThemeSignals()
 
+
 def _theme_signals() -> _ThemeSignals:
+    # Recreate the emitter if Qt has deleted the underlying C++ object.
     global _signals
     try:
         _signals.objectName()
@@ -13,8 +25,24 @@ def _theme_signals() -> _ThemeSignals:
         _signals = _ThemeSignals()
     return _signals
 
+
 def on_theme_changed(slot):
-    _theme_signals().changed.connect(slot)
+    """Call ``slot`` after each theme change, until the widget it styles is deleted."""
+    changed = _theme_signals().changed
+    if isinstance(slot, MethodType):
+        changed.connect(slot)  # Qt disconnects the methods of a deleted object
+        return
+
+    def call_until_deleted() -> None:
+        try:
+            slot()
+        except RuntimeError as exc:
+            if "has been deleted" not in str(exc):
+                raise
+            changed.disconnect(call_until_deleted)
+
+    changed.connect(call_until_deleted)
+
 
 is_dark = False
 
@@ -64,53 +92,74 @@ DARK_PALETTE = {
     "SELECTION_BG": "#3D2A22",
 }
 
-# Initial flat module properties to allow backwards compatibility
-BG_PRIMARY      = LIGHT_PALETTE["BG_PRIMARY"]
-BG_SECONDARY    = LIGHT_PALETTE["BG_SECONDARY"]
-BG_TERTIARY     = LIGHT_PALETTE["BG_TERTIARY"]
-BG_DOCK         = LIGHT_PALETTE["BG_DOCK"]
-BORDER_SUBTLE   = LIGHT_PALETTE["BORDER_SUBTLE"]
-BORDER_STRONG   = LIGHT_PALETTE["BORDER_STRONG"]
-TEXT_PRIMARY    = LIGHT_PALETTE["TEXT_PRIMARY"]
-TEXT_SECONDARY  = LIGHT_PALETTE["TEXT_SECONDARY"]
-TEXT_MUTED      = LIGHT_PALETTE["TEXT_MUTED"]
-ACCENT_CLAY     = LIGHT_PALETTE["ACCENT_CLAY"]
+# Flat color names, initialized to the light theme
+BG_PRIMARY = LIGHT_PALETTE["BG_PRIMARY"]
+BG_SECONDARY = LIGHT_PALETTE["BG_SECONDARY"]
+BG_TERTIARY = LIGHT_PALETTE["BG_TERTIARY"]
+BG_DOCK = LIGHT_PALETTE["BG_DOCK"]
+BORDER_SUBTLE = LIGHT_PALETTE["BORDER_SUBTLE"]
+BORDER_STRONG = LIGHT_PALETTE["BORDER_STRONG"]
+TEXT_PRIMARY = LIGHT_PALETTE["TEXT_PRIMARY"]
+TEXT_SECONDARY = LIGHT_PALETTE["TEXT_SECONDARY"]
+TEXT_MUTED = LIGHT_PALETTE["TEXT_MUTED"]
+ACCENT_CLAY = LIGHT_PALETTE["ACCENT_CLAY"]
 ACCENT_CLAY_HOVER = LIGHT_PALETTE["ACCENT_CLAY_HOVER"]
-ACCENT_CLAY_BG  = LIGHT_PALETTE["ACCENT_CLAY_BG"]
+ACCENT_CLAY_BG = LIGHT_PALETTE["ACCENT_CLAY_BG"]
 ACCENT_CLAY_BG_STRONG = LIGHT_PALETTE["ACCENT_CLAY_BG_STRONG"]
-SUCCESS         = LIGHT_PALETTE["SUCCESS"]
-SUCCESS_BG      = LIGHT_PALETTE["SUCCESS_BG"]
-WARNING         = LIGHT_PALETTE["WARNING"]
-WARNING_BG      = LIGHT_PALETTE["WARNING_BG"]
-ERROR           = LIGHT_PALETTE["ERROR"]
-ERROR_BG        = LIGHT_PALETTE["ERROR_BG"]
-SELECTION_BG    = LIGHT_PALETTE["SELECTION_BG"]
+SUCCESS = LIGHT_PALETTE["SUCCESS"]
+SUCCESS_BG = LIGHT_PALETTE["SUCCESS_BG"]
+WARNING = LIGHT_PALETTE["WARNING"]
+WARNING_BG = LIGHT_PALETTE["WARNING_BG"]
+ERROR = LIGHT_PALETTE["ERROR"]
+ERROR_BG = LIGHT_PALETTE["ERROR_BG"]
+SELECTION_BG = LIGHT_PALETTE["SELECTION_BG"]
 
-FONT_UI    = "Inter, SF Pro Text, system-ui, sans-serif"
-FONT_SERIF = "STIX Two Text, Times New Roman, serif"
-FONT_MONO  = "JetBrains Mono, SF Mono, Consolas, monospace"
+FONT_UI = "Inter, SF Pro Text, system-ui, sans-serif"
+FONT_MONO = "JetBrains Mono, SF Mono, Consolas, monospace"
 
 RADIUS_SM = 4
 RADIUS_MD = 6
-RADIUS_LG = 8
+
 
 def set_dark_mode(dark: bool) -> None:
-    global is_dark, BG_PRIMARY, BG_SECONDARY, BG_TERTIARY, BG_DOCK, BORDER_SUBTLE, BORDER_STRONG, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, ACCENT_CLAY, ACCENT_CLAY_HOVER, ACCENT_CLAY_BG, ACCENT_CLAY_BG_STRONG, SUCCESS, SUCCESS_BG, WARNING, WARNING_BG, ERROR, ERROR_BG, SELECTION_BG
+    """Switch palettes and notify listeners if the theme changed."""
+    global \
+        is_dark, \
+        BG_PRIMARY, \
+        BG_SECONDARY, \
+        BG_TERTIARY, \
+        BG_DOCK, \
+        BORDER_SUBTLE, \
+        BORDER_STRONG, \
+        TEXT_PRIMARY, \
+        TEXT_SECONDARY, \
+        TEXT_MUTED, \
+        ACCENT_CLAY, \
+        ACCENT_CLAY_HOVER, \
+        ACCENT_CLAY_BG, \
+        ACCENT_CLAY_BG_STRONG, \
+        SUCCESS, \
+        SUCCESS_BG, \
+        WARNING, \
+        WARNING_BG, \
+        ERROR, \
+        ERROR_BG, \
+        SELECTION_BG
     changed = bool(dark) != is_dark
     is_dark = dark
     palette = DARK_PALETTE if dark else LIGHT_PALETTE
-    
-    # Update module scope globals so tokens.BG_PRIMARY resolves dynamically
+
     for k, v in palette.items():
         globals()[k] = v
-        
+
     if changed:
         _theme_signals().changed.emit()
 
 
 def apply_qt_palette(app=None) -> None:
-    """Apply token colors to Qt's native palette-backed controls."""
+    """Apply the current colors to the palette of ``app`` or the running application."""
     try:
+        from PyQt6.QtCore import Qt
         from PyQt6.QtGui import QColor, QPalette
         from PyQt6.QtWidgets import QApplication
     except ImportError:
@@ -119,6 +168,12 @@ def apply_qt_palette(app=None) -> None:
     app = app or QApplication.instance()
     if app is None:
         return
+
+    # Parts drawn by the platform style follow the system appearance otherwise.
+    # The setter requires Qt 6.8.
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme"):
+        hints.setColorScheme(Qt.ColorScheme.Dark if is_dark else Qt.ColorScheme.Light)
 
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(BG_PRIMARY))

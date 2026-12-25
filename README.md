@@ -1,197 +1,172 @@
 # OpenFCD
 
-**Fast Checkerboard Demodulation for free-surface reconstruction — desktop app + CLI.**
+[![Tests](https://github.com/xunhe730/OpenFCD/actions/workflows/tests.yml/badge.svg)](https://github.com/xunhe730/OpenFCD/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Reconstructs the free-surface height field η(x, y, t) from high-speed video of
-a checkerboard pattern viewed through water, using the Wildeman / Moisy
-*synthetic schlieren* FCD algorithm. Designed for thin-film wave studies,
-sloshing experiments, mm-scale swimming-robot wakes, and any free-surface
-experiment that films a patterned backdrop through a transparent fluid.
+OpenFCD measures the height of a liquid surface, η(x, y, t), from video of a
+checkerboard seen through the liquid. It implements fast checkerboard
+demodulation (FCD), a synthetic schlieren method, as a desktop application and
+a command-line tool that share one processing pipeline.
 
-## Status
+It suits any experiment that films a patterned backdrop through a transparent
+liquid: capillary and gravity waves, sloshing, thin films, and wakes of small
+floating or swimming bodies.
 
-**v0.0.2** — early release. Core pipeline and GUI are functional; expect
-rough edges. Contributions welcome.
-
-### What's new in 0.0.2
-
-- **Frame management** — Shift multi-select + batch disable / enable /
-  compute on frames; FramePickerDialog excludes disabled frames and the
-  reference frame from selection; SimTree disabled-frame state resets on
-  project switch.
-- **QC CLI** — `openfcd qc-summary` / `noise-floor` / `sensitivity`
-  subcommands for per-frame QC verdicts, flat-water noise-floor stats, and
-  calibration-sensitivity analysis.
-- **GUI polish** — HiDPI-aware preview colorbar at native resolution;
-  profile-composite heatmap & waveform x-axes aligned; unified η color range
-  across EtaMap / EtaHeatmap / ProfileScene / ProfileComposite; Qt palette
-  theming; annotation flushed to disk before each run.
+![Height map of a synthetic circular wave around an opaque body](https://raw.githubusercontent.com/xunhe730/OpenFCD/main/docs/images/main-window.png)
 
 ## Features
 
-- **End-to-end desktop GUI** (PyQt6) with a STAR-CCM+-style 3-pane layout:
-  simulation tree · scene tabs · properties.
-- **First-class CLI** (`openfcd run path.ofcd`) — GUI and CLI share the same
-  pipeline, producing byte-identical `results.h5`.
-- **Per-frame debug mode** — compute a single frame, tune parameters live with
-  a slider, re-compute without re-running the whole sequence.
-- **Robust to imperfect reference frames**:
-  - Automatic carrier-period *scale normalization* when the reference was
-    captured at a slightly different zoom
-  - Optional spatial high-pass to remove non-physical low-frequency drift from
-    cross-session ref/def pairs
-- **Project files on disk** — `*.ofcd/` directories contain a git-friendly
-  `project.yaml`, snapshot runs under `runs/{id}/`, and annotations under
-  `annotations/default.json`.
-- **HDF5 results** with SWMR so scripts can tail the output while a run is in
-  progress.
-- **Session resume on re-open** — re-opening a previously-computed `.ofcd`
-  lands directly on the last saved state: frames are filtered, reference is
-  set, the most recent run's η overlay is restored, and the annotation
-  ROI/mask is populated. Stale `last_run_id` self-heals when the result
-  file is missing. Use *File → Re-import Frames…* to re-run the import flow
-  (blocked while a run is active).
-- **Window/splitter geometry persisted** across sessions via `QSettings`.
+- **Whole workflow in one window.** Import frames, set the optics, choose a
+  reference, mark opaque bodies, preview single frames, run the sequence and
+  inspect the results.
+- **Scriptable.** Every run can be started from the command line. The desktop
+  application and the CLI write identical numbers.
+- **Layered optics.** The effective optical depth accounts for windows and
+  other layers between the pattern and the surface.
+- **Opaque bodies.** Draw body outlines by hand, or propagate a few outlines
+  through the sequence with SAM 2, then review them before use.
+- **Quality control.** Each frame is stored with diagnostic maps and a `PASS`,
+  `WARN` or `FAIL` verdict.
+- **Wave analysis.** Extract line profiles, wave heights, wavelengths and
+  amplitude maps, and export figures.
+- **Reproducible projects.** Settings are kept in a readable `project.yaml`;
+  each run is a separate snapshot in HDF5.
 
 ## Installation
 
-Requires Python 3.11+.
+OpenFCD requires Python 3.11 or later.
 
 ```bash
-# CLI only
-pip install openfcd
+# Desktop application and command line
+pip install "openfcd[gui] @ git+https://github.com/xunhe730/OpenFCD@v0.1.0"
 
-# CLI + desktop GUI (PyQt6)
-pip install 'openfcd[gui]'
+# Command line only
+pip install "openfcd @ git+https://github.com/xunhe730/OpenFCD@v0.1.0"
 ```
 
-### Development install
+Automatic mask propagation additionally needs
+[SAM 2](https://github.com/facebookresearch/sam2), PyTorch and a model
+checkpoint, which are installed separately. Everything else works without them.
+
+## Quick start
+
+### Desktop application
+
+```bash
+python -m openfcd.gui
+```
+
+1. Choose **File → New Project** and select the folder of recorded frames.
+2. Enter the side length of one checkerboard cell and the thickness and
+   refractive index of each layer, ordered from the pattern to the surface.
+3. Set the reference: an image of the flat surface recorded in the same session.
+4. Draw a region of interest and outline any opaque body.
+5. Click **Compute This Frame** to check one frame, then **Run All Frames**.
+
+### Command line
+
+```bash
+openfcd new waves --image-folder /path/to/frames --pattern "Img*.jpg"
+```
+
+This creates `waves.ofcd/`. Edit the optics and the reference in
+`waves.ofcd/project.yaml`:
+
+```yaml
+geometry:
+  pattern_period_mm: 1.2        # side length of one checkerboard cell
+  optical_stack:
+    preset: custom
+    layers:                     # from the pattern to the surface
+      - {thickness_mm: 4.0, medium: acrylic, n: 1.49}
+      - {thickness_mm: 10.0, medium: water, n: 1.333}
+reference:
+  mode: use_existing
+  source: /path/to/flat_surface.jpg
+```
+
+Then run the sequence and check its quality:
+
+```bash
+openfcd validate waves.ofcd
+openfcd run waves.ofcd
+openfcd qc-summary waves.ofcd --all --output-dir qc/
+```
+
+`openfcd --help` lists all commands, and `openfcd COMMAND --help` describes one.
+
+### Reading the results
+
+Each run is saved as `waves.ofcd/runs/<run-id>/results.h5`.
+
+```python
+import h5py
+
+with h5py.File("waves.ofcd/runs/<run-id>/results.h5") as f:
+    batch = f["batches/default"]
+    eta = batch["frames/0"][:]                      # surface height, mm
+    px_per_mm = batch.attrs["pixel_per_mm_median"]
+```
+
+Pixels that could not be measured, such as those behind an opaque body, are `NaN`.
+
+## Accuracy
+
+The absolute height scales inversely with the effective optical depth and with
+the square of the image scale, so an error of 1% in the checkerboard cell size
+changes the height by about 2%. Measure the printed pattern rather than relying
+on its nominal size.
+
+The method assumes small surface slopes and a camera far above the surface, and
+it measures height relative to the mean level of the field of view. Record the
+reference in the same session as the experiment: a reference taken with a
+different camera position or water depth biases the result.
+
+The test suite reconstructs a synthetic surface of known height through one and
+two optical layers and requires the amplitude to agree within 2%. See
+[docs/method.md](docs/method.md) for the equations.
+
+> **Upgrading from 0.0.x:** earlier versions used an inverted refractive-index
+> ratio for layers other than the liquid. Heights measured through a window were
+> too small, by about 6% for 4 mm of acrylic under 10 mm of water. Recompute
+> those runs. Setups without a window are not affected.
+
+## Documentation
+
+- [Method](docs/method.md): from images to surface height
+- [Parallel execution](docs/parallel-execution.md): workers, storage and reproducibility
+- [Changelog](CHANGELOG.md)
+
+## Citing OpenFCD
+
+If OpenFCD contributes to a publication, please cite the software version you
+used and the method paper by Wildeman (2018). GitHub's **Cite this repository**
+button provides the software reference, taken from [CITATION.cff](CITATION.cff).
+
+- S. Wildeman, *Real-time quantitative Schlieren imaging by fast Fourier
+  demodulation of a checkered backdrop*, Experiments in Fluids **59**, 97 (2018).
+  [doi:10.1007/s00348-018-2553-9](https://doi.org/10.1007/s00348-018-2553-9)
+- F. Moisy, M. Rabaud, K. Salsac, *A synthetic Schlieren method for the
+  measurement of the topography of a liquid interface*, Experiments in Fluids
+  **46**, 1021–1036 (2009).
+  [doi:10.1007/s00348-008-0608-z](https://doi.org/10.1007/s00348-008-0608-z)
+
+## Contributing
+
+Bug reports and pull requests are welcome on
+[GitHub](https://github.com/xunhe730/OpenFCD/issues).
 
 ```bash
 git clone https://github.com/xunhe730/OpenFCD.git
 cd OpenFCD
-pip install -e '.[gui,dev]'   # editable, with GUI + test/lint extras
-```
-
-## Quick start
-
-### GUI
-
-```bash
-python -m openfcd.gui
-# or
-python -m openfcd
-```
-
-Workflow:
-
-1. **File → New Project** → point at a folder of image frames, set the
-   checker cell side length (mm), window thickness, fluid depth.
-2. Click a frame in the tree → **Set as Reference** (pick a flat-water frame
-   captured in the same session).
-3. Draw an ROI + optional occlusion polygon on the preview.
-4. Click **Compute This Frame** to preview one frame.
-5. Tune the **Highpass σ** slider if the result shows large-scale drift.
-6. Click **Run All Frames** when satisfied.
-
-### CLI
-
-```bash
-# Create a new project
-openfcd new myproject --image-folder /path/to/frames --pattern 'Img*.jpg'
-
-# Edit myproject.ofcd/project.yaml for geometry & process parameters,
-# then run
-openfcd run myproject.ofcd
-
-# Results land under myproject.ofcd/runs/{timestamp}/results.h5
-
-# Render QC panels for a frame or for all frames in a run
-openfcd qc-summary myproject.ofcd --run run-YYYYMMDD-HHMMSS --frame 0 -o qc.png
-openfcd qc-summary myproject.ofcd --run run-YYYYMMDD-HHMMSS --all --output-dir qc/
-
-# Estimate flat-water noise floor and calibration sensitivity
-openfcd noise-floor myproject.ofcd --from-run run-YYYYMMDD-HHMMSS -o noise_floor.json
-openfcd sensitivity myproject.ofcd --run run-YYYYMMDD-HHMMSS --frame 0 -o sensitivity.json
-```
-
-## Algorithm notes
-
-FCD measures η by comparing the apparent displacement of a checkerboard
-pattern seen through the water surface. The algorithm steps:
-
-1. **Flatfield** (`openfcd.core.flatfield`) — divide out smooth illumination
-   variation using a Gaussian background.
-2. **Carrier detection** (`openfcd.core.fcd.calculate_carriers`) — find the
-   two dominant spatial-frequency peaks of the checkerboard in k-space.
-3. **Scale normalization** (`openfcd.core.registration`) — if the reference
-   and deformed frames were shot at slightly different zooms, rescale the
-   reference to match the deformed frame's carrier period. Triggers at 0.5 %
-   mismatch.
-4. **Occlusion inpaint** — mask the robot/object and replace with a
-   synthesized carrier field so the FCD demodulation sees continuous texture.
-5. **Cosine taper** — soften image boundaries to suppress FFT edge artifacts.
-6. **Demodulation + phase unwrap** (`openfcd.core.fcd.fcd`) — extract the
-   pixel-displacement field (u, v) at each carrier.
-7. **Poisson integration** (`fftinvgrad`) — integrate (u, v) to get the
-   apparent depth, then calibrate to mm using the optical stack geometry.
-8. **Post-processing** — plane detrend, filament suppression, optional
-   high-pass filter, edge NaN margin.
-
-`geometry.pattern_period_mm` is the legacy project-file key, but its physical
-meaning is `checker_cell_mm`: the side length of one single checkerboard cell,
-not the full black-white cycle. The carrier calibration assumes
-`|k_phys| = π√2 / checker_cell_mm`.
-
-Each computed frame stores a QC verdict (`PASS`, `WARN`, or `FAIL`) plus the
-stats and QC maps used to reach it. The default warning/fail thresholds are
-kept under `project.qc`: saturated ratio 0.001, invalid ratio 0.20,
-carrier amplitude median minimum 1e-6, normalized Poisson/curl residual
-warning 0.10 and fail 0.20, and phase warning at 0.7π / fail at 0.9π. These
-are conservative starting points and should be calibrated against flat-water
-data for each optical setup.
-
-Physical correctness depends on the reference frame. Best results come from
-a flat-water reference captured in the same acquisition session as the
-deformed frames. For cross-session references the high-pass filter (slider
-in the GUI, `process.highpass_sigma_px` in project.yaml) removes
-low-frequency drift.
-
-## Project structure
-
-```
-openfcd/
-├── core/          # FCD algorithm (fcd, flatfield, inpaint, mask, …)
-├── geometry/      # Optical-stack calibration
-├── io/            # project.yaml schema, HDF5 results, annotations
-├── pipeline/      # Stage protocol + orchestration
-├── cli/           # Typer CLI (new / run / replay / project)
-└── gui/           # PyQt6 GUI (main window, panels, scenes, renderers)
-```
-
-## Development
-
-```bash
-# Run tests
+pip install -e ".[gui,dev]"
 pytest
-
-# Lint
-ruff check openfcd tests
+ruff check . && ruff format --check .
 ```
-
-Golden-comparison tests (`tests/golden/`) require a local BOS reference
-dataset. Set `OPENFCD_BOS_ROOT` to the dataset root to enable them; otherwise
-they are skipped.
 
 ## License
 
-[MIT](LICENSE) — see `LICENSE` for full text.
-
-## Acknowledgements
-
-The FCD method is due to Moisy, Rabaud & Salsac (2009), "A synthetic
-Schlieren method for the measurement of the topography of a liquid
-interface", and Wildeman (2018), "Real-time quantitative Schlieren imaging
-by fast Fourier demodulation of a checkered backdrop". This project's
-reference implementation follows Wildeman's **pyfcd** approach, extended
-with a PyQt6 GUI, CLI, and engineering polish for experimental use.
+OpenFCD is released under the [MIT License](LICENSE). The demodulation core is
+adapted from [pyfcd](https://github.com/kasper64/pyfcd); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The desktop application uses
+PyQt6, which has its own license (GPLv3 or commercial).

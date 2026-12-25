@@ -1,16 +1,14 @@
-"""Reference-image builder.
+"""Build a reference image from a set of frames.
 
-Constructs a reference (background) image from a subset of frames in an
-image sequence.  Supports three reducers:
-  - median  — robust to transient occlusions (default)
-  - mean    — less noisy when no occlusion present
-  - min     — keeps darkest pixels, useful for back-lit setups
+The reducers are ``median`` (robust to transient occlusion), ``mean`` (less
+noisy without occlusion) and ``min`` (keeps the darkest values).
 
 Usage::
 
     from openfcd.core.reference_builder import build_reference
-    ref = build_reference(Path("DATA/20Hz/s2"), "Img*.jpg", n=100, stride=11)
+    ref = build_reference(Path("DATA/run"), "Img*.jpg", n=100, stride=11)
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -44,30 +42,26 @@ def build_reference(
     Returns
     -------
     np.ndarray
-        Float64 grayscale reference image (0–1 range if input was 8-bit).
+        Float64 grayscale reference image. Color images are scaled to 0-1;
+        grayscale images keep their stored intensity values.
     """
     from openfcd.io.image import scan_frames
     from openfcd.pipeline.compute import load_gray
 
     all_frames = scan_frames(frames_dir, pattern)
     if not all_frames:
-        raise FileNotFoundError(
-            f"No frames matching '{pattern}' in {frames_dir}"
-        )
+        raise FileNotFoundError(f"No frames matching '{pattern}' in {frames_dir}")
 
-    # Sample frames with stride
     sampled = all_frames[::stride][:n]
     if not sampled:
         raise ValueError(f"Sampling produced 0 frames (stride={stride}, n={n})")
 
-    # Load and stack
     first = load_gray(sampled[0])
     stack = np.empty((len(sampled), *first.shape), dtype=np.float64)
     stack[0] = first
     for i, p in enumerate(sampled[1:], 1):
         stack[i] = load_gray(p)
 
-    # Reduce
     if reducer == "median":
         return np.median(stack, axis=0)
     elif reducer == "mean":
@@ -84,10 +78,8 @@ def build_reference_from_paths(
 ) -> np.ndarray:
     """Build a reference image from an explicit list of frame paths.
 
-    Same as :func:`build_reference` but accepts a pre-filtered list of paths
-    instead of re-globbing a directory.  The picker already filtered the
-    user's selection; re-globbing the directory here would silently include
-    disabled or hidden frames.
+    Like :func:`build_reference`, but takes the paths directly, so that frames
+    the caller has excluded are not picked up again from the directory.
 
     Parameters
     ----------

@@ -1,62 +1,30 @@
-"""Compute stage: image pair → calibrated surface height.
+"""Array operations for reconstructing and cleaning a surface height field."""
 
-Ported from BOS/bos/fcd_run.py. Import paths use openfcd.core.*.
-"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional, Sequence, TYPE_CHECKING
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, median_filter, uniform_filter
-from skimage.io import imread
+from scipy.ndimage import median_filter, uniform_filter
 from skimage.color import rgb2gray
+from skimage.io import imread
 
-from openfcd.core.fcd import (
-    Carrier, calculate_carriers, carrier_amplitude,
-    carriers_pixel_per_mm, fcd as fcd_height,
-)
-from openfcd.core.flatfield import flatfield_normalize
-from openfcd.core.inpaint import inpaint_fft, synthesize_from_carriers
-from openfcd.core.mask import (
-    Box, Polygon, auto_mask, detect_filament_occluders, find_largest_interior_blob,
-    find_oriented_polygon, manual_mask, polygon_mask,
-    rectangular_mask, union,
-)
-from openfcd.pipeline.base import Stage, StageEvent, CancelToken
-
-if TYPE_CHECKING:
-    from openfcd.core.polygon_source import PolygonSource
-
-
-def _crop_to_roi(img: np.ndarray, center_rc: tuple,
-                  size_yx_px: tuple) -> tuple:
-    """Rectangular ROI crop. size_yx_px = (height_px, width_px); 0 = keep full
-    along that axis. Returns (cropped, (row0, col0))."""
-    h, w = img.shape
-    sy, sx = size_yx_px
-    if sy <= 0 or sy >= h:
-        sy = h
-    if sx <= 0 or sx >= w:
-        sx = w
-    cy, cx = center_rc
-    r0 = int(max(0, min(h - sy, cy - sy // 2)))
-    c0 = int(max(0, min(w - sx, cx - sx // 2)))
-    return img[r0:r0 + sy, c0:c0 + sx], (r0, c0)
+from openfcd.core.types import Carrier
 
 
 def cosine_taper(shape: tuple, alpha: float = 0.08) -> np.ndarray:
-    """2D Tukey (cosine-tapered) window. `alpha` is the fraction of each
-    axis that is tapered; the central (1-alpha) fraction is exactly 1."""
+    """Return a 2D Tukey window that tapers the fraction ``alpha`` of each axis."""
     from scipy.signal import windows
+
     wy = windows.tukey(shape[0], alpha=alpha)
     wx = windows.tukey(shape[1], alpha=alpha)
     return np.outer(wy, wx)
 
 
 def edge_margin_mask(shape: tuple, margin_px: int) -> np.ndarray:
-    """Boolean mask: True for outer-ring pixels within `margin_px` of any edge."""
+    """Return a mask that is True within ``margin_px`` of any edge."""
     m = np.zeros(shape, dtype=bool)
     if margin_px <= 0:
         return m
@@ -67,22 +35,22 @@ def edge_margin_mask(shape: tuple, margin_px: int) -> np.ndarray:
     return m
 
 
-def detrend_plane(eta: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Subtract a least-squares linear plane fitted over `valid` pixels.
+def detrend_plane(eta: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, tuple[float, float]]:
+    """Subtract a least-squares linear plane fitted over ``valid`` pixels.
 
-    FCD recovers eta only up to a linear plane (it sees only gradients), and
-    any small rigid translation between ref and def shows up as a constant
-    bias in (u, v) that fftinvgrad integrates into a huge ramp. Removing the
-    plane is the standard cleanup.
+    Returns the detrended field and the slope (x, y) of the plane per pixel.
+
+    A small rigid translation between the reference and deformed images biases
+    the displacement uniformly, which gradient integration turns into a large
+    ramp.
     """
     h, w = eta.shape
     yy, xx = np.mgrid[0:h, 0:w]
-    A = np.column_stack([xx[valid].ravel(), yy[valid].ravel(),
-                         np.ones(int(valid.sum()))])
+    A = np.column_stack([xx[valid].ravel(), yy[valid].ravel(), np.ones(int(valid.sum()))])
     b = eta[valid].ravel()
     coef, *_ = np.linalg.lstsq(A, b, rcond=None)
     plane = coef[0] * xx + coef[1] * yy + coef[2]
-    return eta - plane
+    return eta - plane, (float(coef[0]), float(coef[1]))
 
 
 def suppress_nonphysical_eta_filaments(
@@ -97,11 +65,11 @@ def suppress_nonphysical_eta_filaments(
     glint_max_area_px: int = 2500,
     glint_max_size_px: int = 96,
 ) -> np.ndarray:
-    """Suppress non-physical finite eta artifacts near low-signal regions.
+    """Inpaint narrow jumps and compact dipoles in eta near low-signal regions.
 
-    The target is not broad wave structure, but narrow discontinuities and
-    compact red/blue dipoles caused by local carrier corruption (wires, glints,
-    tiny occluders) that leak through the global gradient integration.
+    Wires, glints and small occluders corrupt the carriers locally and leak
+    through the gradient integration. Line-like jumps are also repaired at the
+    image edge, or anywhere if ``low_signal_mask`` is empty or None.
     """
     from skimage.draw import line
     from skimage.measure import label, regionprops
@@ -129,7 +97,7 @@ def suppress_nonphysical_eta_filaments(
         anchor_region = dilation(low_signal_mask, disk(16))
 
     line_mask = np.zeros_like(seed, dtype=bool)
-    # Pin RNG so output is deterministic across repeat calls and threads.
+    # A fixed seed keeps the output deterministic across calls and threads.
     for p0, p1 in probabilistic_hough_line(
         seed,
         threshold=10,
@@ -142,7 +110,8 @@ def suppress_nonphysical_eta_filaments(
         segment[rr, cc] = True
         segment = dilation(segment, disk(2))
         touches_edge = (
-            rr.min() <= 4 or cc.min() <= 4
+            rr.min() <= 4
+            or cc.min() <= 4
             or rr.max() >= work.shape[0] - 4
             or cc.max() >= work.shape[1] - 4
         )
@@ -167,9 +136,7 @@ def suppress_nonphysical_eta_filaments(
             continue
         region_mask = lab == region.label
         touches_edge = (
-            minr <= 4 or minc <= 4
-            or maxr >= work.shape[0] - 4
-            or maxc >= work.shape[1] - 4
+            minr <= 4 or minc <= 4 or maxr >= work.shape[0] - 4 or maxc >= work.shape[1] - 4
         )
         anchored = anchor_region is None or np.any(region_mask & anchor_region) or touches_edge
         if not anchored:
@@ -177,10 +144,9 @@ def suppress_nonphysical_eta_filaments(
         candidate |= region_mask
 
     if anchor_region is not None:
-        # Reflective pinholes often produce compact red/blue dipoles rather
-        # than long line-like jumps. Repair only small residual components that
-        # are attached to a low-carrier/occlusion anchor, so real wave bands
-        # away from glints are left alone.
+        # Reflective pinholes produce compact dipoles rather than lines. Only
+        # small components near an anchor are repaired, so wave bands away from
+        # glints are left alone.
         glint_lab = label((seed & anchor_region).astype(np.uint8))
         for region in regionprops(glint_lab):
             minr, minc, maxr, maxc = region.bbox
@@ -227,10 +193,9 @@ def carrier_phase_residual(
     *,
     window_px: int = 11,
 ) -> np.ndarray:
-    """Local circular phase inconsistency for carrier-demodulated images.
+    """Return the largest absolute deviation (rad) of a carrier phase from its local mean.
 
-    Values near zero mean the carrier phase is locally coherent. Large values
-    flag phase jumps from glints, saturation, and occluder edges.
+    Large values flag phase jumps from glints, saturation and occluder edges.
     """
     from openfcd.core.fcd import fcd_phases
 
@@ -273,10 +238,10 @@ def eta_confidence_mask(
     max_component_size_px: int = 180,
     return_debug: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Detect finite eta artifacts caused by locally unreliable carriers.
+    """Return a mask of finite eta pixels corrupted by unreliable carriers.
 
-    The output mask marks only finite eta pixels that should be locally
-    repaired. Broad, unanchored wave structure is left untouched.
+    Broad wave structure away from any anchor is not marked. With
+    ``return_debug`` also return the intermediate maps.
     """
     from skimage.measure import label, regionprops
     from skimage.morphology import dilation, disk
@@ -341,9 +306,9 @@ def eta_confidence_mask(
     if occlusion_mask is not None and occlusion_mask.shape == work.shape:
         occ = np.asarray(occlusion_mask, dtype=bool)
         if occ.any():
-            near_occlusion = dilation(
-                occ, footprint=disk(max(1, int(occlusion_boundary_px)))
-            ) & ~occ
+            near_occlusion = (
+                dilation(occ, footprint=disk(max(1, int(occlusion_boundary_px)))) & ~occ
+            )
             candidate |= eta_seed_soft & near_occlusion & finite
 
     if candidate.any():
@@ -420,11 +385,10 @@ def fill_small_eta_holes(
     max_aspect_ratio: float = 2.5,
     hard_max_radius_mm: float = 2.0,
 ) -> np.ndarray:
-    """Fill small enclosed NaN holes in a final eta field.
+    """Fill small, compact NaN holes in eta, such as those left by glints.
 
-    This targets small round glint holes accidentally marked as invalid. Large
-    occluders, edge/ROI margins, and wire-like NaN regions are intentionally
-    left untouched.
+    ``radius_mm`` is capped at ``hard_max_radius_mm``. Large occluders,
+    elongated regions and regions touching the border stay NaN.
     """
     if radius_mm <= 0 or px_per_mm <= 0:
         return np.asarray(eta, dtype=np.float64)
@@ -444,7 +408,7 @@ def fill_small_eta_holes(
 
     effective_radius_mm = min(float(radius_mm), float(hard_max_radius_mm))
     radius_px = max(1, int(round(effective_radius_mm * float(px_per_mm))))
-    max_area = np.pi * float(radius_px ** 2)
+    max_area = np.pi * float(radius_px**2)
     max_bbox = max(1, 2 * radius_px)
     pad = max(8, radius_px)
     out = work.copy()
@@ -498,8 +462,14 @@ def poisson_residual_diagnostics(
     measured_sy: np.ndarray,
     *,
     px_per_mm: float,
+    valid_mask: np.ndarray | None = None,
 ) -> dict[str, np.ndarray | float]:
-    """Compare reconstructed eta gradients against measured physical slopes."""
+    """Compare the gradient of eta with the measured slopes (dimensionless).
+
+    Return maps of the residual (x, y and magnitude) and of the slope curl in
+    1/mm, and the residual RMS. Slopes without a valid height are excluded;
+    otherwise occlusion boundaries would appear as curl errors.
+    """
     eta = np.asarray(eta_mm, dtype=np.float64)
     sx = np.asarray(measured_sx, dtype=np.float64)
     sy = np.asarray(measured_sy, dtype=np.float64)
@@ -508,13 +478,24 @@ def poisson_residual_diagnostics(
     if px_per_mm <= 0:
         raise ValueError("px_per_mm must be positive")
 
+    valid = np.isfinite(eta) & np.isfinite(sx) & np.isfinite(sy)
+    if valid_mask is not None:
+        mask = np.asarray(valid_mask, dtype=bool)
+        if mask.shape != eta.shape:
+            raise ValueError("valid_mask must share eta_mm shape")
+        valid &= mask
+    sx = np.where(valid, sx, np.nan)
+    sy = np.where(valid, sy, np.nan)
+
     spacing_mm = 1.0 / float(px_per_mm)
     grad_y, grad_x = np.gradient(eta, spacing_mm, spacing_mm, edge_order=1)
     residual_x = grad_x - sx
     residual_y = grad_y - sy
-    residual_mag = np.sqrt(residual_x ** 2 + residual_y ** 2)
-    finite = np.isfinite(residual_mag)
-    residual_rms = float(np.sqrt(np.nanmean(residual_mag[finite] ** 2))) if finite.any() else float("nan")
+    residual_mag = np.sqrt(residual_x**2 + residual_y**2)
+    finite = np.isfinite(residual_mag) & valid
+    residual_rms = (
+        float(np.sqrt(np.nanmean(residual_mag[finite] ** 2))) if finite.any() else float("nan")
+    )
 
     dsy_dx = np.gradient(sy, spacing_mm, axis=1, edge_order=1)
     dsx_dy = np.gradient(sx, spacing_mm, axis=0, edge_order=1)
@@ -529,30 +510,31 @@ def poisson_residual_diagnostics(
 
 
 def load_gray(path: Path | str) -> np.ndarray:
-    img = imread(str(path))
+    """Load an image as a float64 grayscale array.
+
+    Color images are scaled to [0, 1]; grayscale images keep their stored range.
+    An alpha channel is ignored.
+
+    Raises:
+        OSError: If the file is not a readable image. The message names the file.
+    """
+    try:
+        img = imread(str(path))
+    except FileNotFoundError:
+        raise
+    except Exception as exc:
+        raise OSError(f"Cannot read image {path}: {exc}") from exc
+    if img.ndim == 3 and img.shape[2] in (2, 4):
+        img = img[..., :-1].squeeze()
     if img.ndim == 3:
         img = rgb2gray(img)
     return img.astype(np.float64)
 
 
 @dataclass
-class FCDResult:
-    eta_mm: np.ndarray            # surface height (mm) over full image (NaN where masked)
-    mask: np.ndarray              # union of all occlusion masks applied during processing
-    pixel_per_mm: float
-    carriers: Sequence[Carrier]
-    raw_eta_pix: np.ndarray       # un-calibrated pyfcd output, kept for debugging
-    robot_box: Optional[Box] = None
-    robot_poly: Optional[Polygon] = None
-    roi_offset: tuple = (0, 0)
-    polygon_source_kind: str = "fixed"
-
-
-@dataclass
 class GeomParams:
     """Optical geometry parameters needed for calibration."""
-    pattern_period_mm: float
-    alpha: float           # sensitivity factor
-    h_p_eff_mm: float      # effective pattern-to-surface distance (mm)
 
-
+    pattern_period_mm: float  # checker cell side, not the black-white cycle
+    alpha: float  # 1 - n_air / n, with n the index of the layer below the surface
+    h_p_eff_mm: float  # effective pattern-to-surface distance (mm)

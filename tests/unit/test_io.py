@@ -1,14 +1,16 @@
 from __future__ import annotations
+
 from pathlib import Path
+
 import numpy as np
-import pytest
 from PIL import Image
 
-from openfcd.io.store import FileSessionStore
+from openfcd.io.image import scan_frames
+from openfcd.io.project import ProjectModel
 from openfcd.io.result import HDF5ResultStore
-from openfcd.io.image import scan_frames, parse_frame_number, load_frame
-from openfcd.pipeline.runner import PipelineRunner
+from openfcd.io.store import FileSessionStore
 from openfcd.pipeline.base import StageEvent
+from openfcd.pipeline.runner import PipelineRunner
 
 
 def test_session_store_new_creates_structure(tmp_path: Path) -> None:
@@ -27,6 +29,49 @@ def test_session_store_open_reads_project(tmp_path: Path) -> None:
     s2 = FileSessionStore.open(proj_dir)
     assert s2.project.name == "demo_proj"
     s2.close()
+
+
+def test_session_store_save_skips_project_yaml_when_project_unchanged(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    proj_dir = tmp_path / "demo.ofcd"
+    store = FileSessionStore.new(proj_dir, name="demo")
+    calls = []
+    original_to_yaml = ProjectModel.to_yaml
+
+    def spy_to_yaml(self, path=None):
+        calls.append(path)
+        return original_to_yaml(self, path)
+
+    monkeypatch.setattr(ProjectModel, "to_yaml", spy_to_yaml)
+
+    store.save()
+
+    assert calls == []
+
+
+def test_session_store_save_writes_project_yaml_when_project_changes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    proj_dir = tmp_path / "demo.ofcd"
+    store = FileSessionStore.new(proj_dir, name="demo")
+    calls = []
+    original_to_yaml = ProjectModel.to_yaml
+
+    def spy_to_yaml(self, path=None):
+        calls.append(path)
+        return original_to_yaml(self, path)
+
+    monkeypatch.setattr(ProjectModel, "to_yaml", spy_to_yaml)
+    store.project.data.frames_dir = "/tmp/new-frames"
+
+    store.save()
+    reopened = FileSessionStore.open(proj_dir)
+
+    assert calls
+    assert reopened.project.data.frames_dir == "/tmp/new-frames"
 
 
 def test_config_fingerprint_changes_with_geometry(tmp_path: Path) -> None:
@@ -67,6 +112,8 @@ def test_result_store_write_read_frame(tmp_path: Path) -> None:
     with HDF5ResultStore.open(h5_path, mode="r") as store:
         out = store.read_frame("b1", 42)
         assert np.allclose(out, eta)
+        assert store.read_frame_attrs("b1", 42)["eta_mean_mm"] == np.nanmean(eta)
+        assert store.read_frame_attrs("b1", 42)["eta_rms_mm"] == np.sqrt(np.nanmean(eta**2))
 
 
 def test_result_store_write_read_frame_qc_datasets(tmp_path: Path) -> None:
@@ -93,7 +140,9 @@ def test_result_store_write_read_frame_qc_datasets(tmp_path: Path) -> None:
         store.write_frame("b1", 7, eta, attrs, qc_datasets=qc)
     with HDF5ResultStore.open(h5_path, mode="r") as store:
         assert set(qc).issubset(store.list_frame_qc("b1", 7))
-        np.testing.assert_allclose(store.read_frame_qc("b1", 7, "carrier_amplitude"), qc["carrier_amplitude"])
+        np.testing.assert_allclose(
+            store.read_frame_qc("b1", 7, "carrier_amplitude"), qc["carrier_amplitude"]
+        )
         np.testing.assert_array_equal(store.read_frame_qc("b1", 7, "valid_mask"), qc["valid_mask"])
         assert store.read_frame_attrs("b1", 7)["saturated_ratio"] == 0.125
         assert store.read_frame_attrs("b1", 7)["poisson_residual_rms"] == 0.01
@@ -112,20 +161,11 @@ def test_result_store_batch_status(tmp_path: Path) -> None:
         assert st == {"total": 4, "done": 2, "error": 1, "skipped": 1}
 
 
-def test_parse_frame_number() -> None:
-    assert parse_frame_number("Img2000606.jpg") == 2000606
-    assert parse_frame_number("Img001.jpg") == 1
-
-
 def test_scan_frames(tmp_path: Path) -> None:
     for n in (3, 1, 2):
         Image.new("L", (4, 4), color=n).save(tmp_path / f"Img00{n}.jpg")
     paths = scan_frames(tmp_path)
-    assert len(paths) == 3
-    assert [parse_frame_number(p.name) for p in paths] == [1, 2, 3]
-    arr = load_frame(paths[0])
-    assert arr.shape == (4, 4)
-    assert arr.dtype == np.float32
+    assert [p.name for p in paths] == ["Img001.jpg", "Img002.jpg", "Img003.jpg"]
 
 
 def test_pipeline_runner_serial() -> None:
@@ -134,12 +174,24 @@ def test_pipeline_runner_serial() -> None:
 
         def run(self, ctx, cancel=None):
             yield StageEvent(
-                kind="start", stage="mock", batch=None, frame_idx=None,
-                substage=None, progress=0.0, total=1, completed=0,
+                kind="start",
+                stage="mock",
+                batch=None,
+                frame_idx=None,
+                substage=None,
+                progress=0.0,
+                total=1,
+                completed=0,
             )
             yield StageEvent(
-                kind="finish", stage="mock", batch=None, frame_idx=None,
-                substage=None, progress=1.0, total=1, completed=1,
+                kind="finish",
+                stage="mock",
+                batch=None,
+                frame_idx=None,
+                substage=None,
+                progress=1.0,
+                total=1,
+                completed=1,
             )
 
         def dry_run(self, ctx):

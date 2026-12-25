@@ -1,18 +1,20 @@
-"""Pure per-frame FCD compute.
+"""Per-frame FCD reconstruction.
 
-`compute_frame(FrameInputs) -> FrameResult` is the single algorithmic path
-shared by GUI single-frame preview and CLI/GUI multi-frame Run. The function
-is pure modulo two documented side-effect channels (``progress_cb`` and
-``cancel``) — no Session/Store/HDF5/GUI imports anywhere in this module.
+:func:`compute_frame` is the single algorithmic path shared by preview and full
+runs. It depends on no session, HDF5 or GUI code; its only side channels are
+``progress_cb`` and ``cancel``.
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-if TYPE_CHECKING:  # typing-only imports — keep frame.py side-effect free
+if TYPE_CHECKING:
     from pathlib import Path
 
     from openfcd.core.mask import Box, Polygon
@@ -21,10 +23,12 @@ if TYPE_CHECKING:  # typing-only imports — keep frame.py side-effect free
     from openfcd.pipeline.base import CancelToken
     from openfcd.pipeline.compute import GeomParams
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class ProcessParams:
-    """Narrow projection of ProjectModel.process actually read by compute_frame."""
+    """The processing settings read by compute_frame."""
 
     flatfield_sigma_auto: bool
     flatfield_sigma: float
@@ -36,7 +40,7 @@ class ProcessParams:
     small_hole_fill_radius_mm: float
 
     @classmethod
-    def from_project(cls, project: "ProjectModel") -> "ProcessParams":
+    def from_project(cls, project: ProjectModel) -> ProcessParams:
         p = project.process
         return cls(
             flatfield_sigma_auto=bool(getattr(p, "flatfield_sigma_auto", True)),
@@ -46,29 +50,32 @@ class ProcessParams:
             detrend=str(p.detrend),
             auto_scale_ref=bool(getattr(p, "auto_scale_ref", True)),
             highpass_sigma_px=float(getattr(p, "highpass_sigma_px", 0.0)),
-            small_hole_fill_radius_mm=float(
-                getattr(p, "small_hole_fill_radius_mm", 1.0)
-            ),
+            small_hole_fill_radius_mm=float(getattr(p, "small_hole_fill_radius_mm", 1.0)),
         )
 
 
 @dataclass(frozen=True)
 class FrameInputs:
-    """Per-frame compute package — one per `compute_frame` call."""
+    """Inputs of one compute_frame call."""
 
     ref_img: np.ndarray
     def_img: np.ndarray
-    geom: "GeomParams"
+    geom: GeomParams
     process: ProcessParams
-    roi_box: "Box | None"
-    robot_poly: "Polygon | None"
+    roi_box: Box | None
+    robot_poly: Polygon | None
     fast_preview: bool
     ref_shape: tuple[int, int]
+    robot_mask: np.ndarray | None = None
+    robot_mask_info: dict[str, Any] = field(default_factory=dict)
+    robot_pad_px: int = 4
+    robot_pad_mm: float = 0.0
+    reference_precompute: ReferencePrecompute | None = None
 
 
 @dataclass(frozen=True)
 class FrameResult:
-    """Output of compute_frame. eta_mm is always embedded in ref_shape."""
+    """Output of compute_frame; ``eta_mm`` has the reference image shape, NaN where invalid."""
 
     eta_mm: np.ndarray
     qc_datasets: dict[str, np.ndarray] | None
@@ -89,17 +96,27 @@ class FrameResult:
 
 @dataclass(frozen=True)
 class FrameInputsSnapshot:
-    """Frame-invariant context built once per Run / per preview session."""
+    """Frame-independent inputs, built once per run or preview.
+
+    ``mask_run_id`` names the automatic mask run that all frames use, also if
+    another one is accepted meanwhile.
+    """
 
     process: ProcessParams
-    geom: "GeomParams"
+    geom: GeomParams
     ref_img: np.ndarray
     ref_shape: tuple[int, int]
-    annotation: "AnnotationSchema | None"
-    roi_box: "Box | None"
+    annotation: AnnotationSchema | None
+    roi_box: Box | None
+    project_dir: Path | None = None
+    mask_mode: str = "manual"
+    mask_run_id: str | None = None
+    robot_pad_px: int = 4
+    robot_pad_mm: float = 0.0
+    reference_precompute: ReferencePrecompute | None = None
 
     @classmethod
-    def from_run_context(cls, ctx: dict) -> "FrameInputsSnapshot":
+    def from_run_context(cls, ctx: dict) -> FrameInputsSnapshot:
         project = ctx["project"]
         ref_img = ctx["reference_image"]
         geom = ctx["geom_params"]
@@ -112,16 +129,22 @@ class FrameInputsSnapshot:
             ref_shape=tuple(ref_img.shape),  # type: ignore[arg-type]
             annotation=annotation,
             roi_box=roi_box,
+            project_dir=ctx.get("project_dir"),
+            mask_mode=project.mask.mode,
+            mask_run_id=_mask_run_id(project, ctx.get("project_dir")),
+            robot_pad_px=_annotation_robot_pad_px(annotation),
+            robot_pad_mm=_annotation_robot_pad_mm(annotation),
         )
 
     @classmethod
     def from_session(
         cls,
-        session_annotation: "AnnotationSchema | None",
-        project: "ProjectModel",
-        geom: "GeomParams",
+        session_annotation: AnnotationSchema | None,
+        project: ProjectModel,
+        geom: GeomParams,
         ref_img: np.ndarray,
-    ) -> "FrameInputsSnapshot":
+        project_dir: Path | None = None,
+    ) -> FrameInputsSnapshot:
         return cls(
             process=ProcessParams.from_project(project),
             geom=geom,
@@ -129,10 +152,34 @@ class FrameInputsSnapshot:
             ref_shape=tuple(ref_img.shape),  # type: ignore[arg-type]
             annotation=session_annotation,
             roi_box=_annotation_roi_box(session_annotation),
+            project_dir=project_dir,
+            mask_mode=project.mask.mode,
+            mask_run_id=_mask_run_id(project, project_dir),
+            robot_pad_px=_annotation_robot_pad_px(session_annotation),
+            robot_pad_mm=_annotation_robot_pad_mm(session_annotation),
         )
 
 
-def _annotation_roi_box(annotation: "AnnotationSchema | None") -> "Box | None":
+def _mask_run_id(project: ProjectModel, project_dir: Path | None) -> str | None:
+    if project.mask.mode != "auto":
+        return None
+    from openfcd.pipeline.robot_mask import active_auto_mask_run
+
+    return active_auto_mask_run(project_dir)
+
+
+def _annotation_robot_pad_px(annotation: AnnotationSchema | None) -> int:
+    """Return the padding of a body whose annotation gives no margin in mm."""
+    return 4 if annotation is None else 0
+
+
+def _annotation_robot_pad_mm(annotation: AnnotationSchema | None) -> float:
+    if annotation is None:
+        return 0.0
+    return max(0.0, float(annotation.dilate_cells) * float(annotation.cell_mm))
+
+
+def _annotation_roi_box(annotation: AnnotationSchema | None) -> Box | None:
     if annotation is None:
         return None
     roi = annotation.roi
@@ -148,31 +195,54 @@ def _annotation_roi_box(annotation: "AnnotationSchema | None") -> "Box | None":
     )
 
 
-def _resolve_frame_polygon(
-    annotation: "AnnotationSchema | None", frame_name: str
-) -> "Polygon | None":
-    if annotation is None:
-        return None
-    polys = annotation.frame_polygons.get(frame_name, [])
-    if polys and polys[0].vertices:
-        from openfcd.core.mask import Polygon
+def _resolve_frame_polygon(annotation: AnnotationSchema | None, frame_name: str) -> Polygon | None:
+    from openfcd.pipeline.frame_polygons import resolve_body_polygon_for_frame
 
-        return Polygon([(float(v[0]), float(v[1])) for v in polys[0].vertices])
-    return None
+    vertices = resolve_body_polygon_for_frame(
+        annotation,
+        frame_idx=None,
+        frame_name=frame_name,
+    )
+    if vertices is None:
+        return None
+    from openfcd.core.mask import Polygon
+
+    return Polygon([(float(row), float(col)) for row, col in vertices])
 
 
 def build_frame_inputs(
     snapshot: FrameInputsSnapshot,
-    frame_path: "Path",
+    frame_path: Path,
     *,
     fast_preview: bool,
     def_img: np.ndarray | None = None,
 ) -> FrameInputs:
-    """Build per-frame inputs. Loads `def_img` from disk when not supplied."""
+    """Build the inputs of one frame, loading the image unless ``def_img`` is given."""
     from openfcd.pipeline.compute import load_gray
 
     deformed = def_img if def_img is not None else load_gray(frame_path)
     robot_poly = _resolve_frame_polygon(snapshot.annotation, frame_path.name)
+    robot_mask = None
+    robot_mask_info: dict[str, Any] = {}
+    if snapshot.mask_mode == "auto":
+        from openfcd.pipeline.robot_mask import resolve_robot_mask_for_frame
+
+        resolved = resolve_robot_mask_for_frame(
+            snapshot.project_dir,
+            snapshot.annotation,
+            frame_path.name,
+            tuple(deformed.shape),
+            mask_mode="auto",
+            mask_run_id=snapshot.mask_run_id,
+        )
+        robot_mask = resolved.mask
+        robot_poly = None
+        robot_mask_info = {
+            "source": resolved.source,
+            "run_id": resolved.run_id or "",
+            "visibility": resolved.visibility,
+            "confidence": resolved.confidence,
+        }
     return FrameInputs(
         ref_img=snapshot.ref_img,
         def_img=deformed,
@@ -180,8 +250,89 @@ def build_frame_inputs(
         process=snapshot.process,
         roi_box=snapshot.roi_box,
         robot_poly=robot_poly,
+        robot_mask=robot_mask,
+        robot_mask_info=robot_mask_info,
+        robot_pad_px=snapshot.robot_pad_px,
+        robot_pad_mm=snapshot.robot_pad_mm,
         fast_preview=fast_preview,
         ref_shape=snapshot.ref_shape,
+        reference_precompute=snapshot.reference_precompute,
+    )
+
+
+@dataclass(frozen=True)
+class ReferencePrecompute:
+    """Cached reference-image intermediates, shared read-only by frame threads.
+
+    The filament mask and cleaned reference are not reused when scale
+    registration replaces the reference for a frame.
+    """
+
+    ref_ff: np.ndarray
+    carriers0: tuple[Any, ...]
+    filament_mask: np.ndarray
+    ref_clean: np.ndarray
+    carriers: tuple[Any, ...]
+
+
+def prepare_reference_precompute(
+    snapshot: FrameInputsSnapshot, *, fast_preview: bool
+) -> FrameInputsSnapshot:
+    """Return the snapshot with the reference intermediates precomputed.
+
+    Return it unchanged if they are already present, if fast preview would
+    downsample the images, or if the computation fails.
+    """
+    if snapshot.reference_precompute is not None:
+        return snapshot
+    h_img, w_img = snapshot.ref_img.shape
+    if fast_preview and min(2, max(h_img, w_img) // 2500) >= 2:
+        return snapshot
+
+    from openfcd.core.fcd import calculate_carriers
+    from openfcd.core.flatfield import flatfield_normalize
+    from openfcd.core.inpaint import inpaint_fft, synthesize_from_carriers
+    from openfcd.core.mask import detect_filament_occluders
+
+    if snapshot.process.flatfield_sigma_auto:
+        sigma = float(np.clip(max(h_img, w_img) * 0.06, 100.0, 2000.0))
+    else:
+        sigma = float(snapshot.process.flatfield_sigma)
+
+    ref_img = snapshot.ref_img
+    roi_box = snapshot.roi_box
+    if roi_box is not None:
+        r0 = max(0, roi_box.row0)
+        c0 = max(0, roi_box.col0)
+        r1 = min(ref_img.shape[0], roi_box.row0 + roi_box.height)
+        c1 = min(ref_img.shape[1], roi_box.col0 + roi_box.width)
+        ref_img = ref_img[r0:r1, c0:c1]
+
+    try:
+        ref_ff = flatfield_normalize(ref_img, sigma=sigma)
+        carriers0 = tuple(calculate_carriers(ref_ff - ref_ff.mean()))
+        filament_mask = detect_filament_occluders(ref_ff, list(carriers0))
+        ref_clean = ref_ff
+        if filament_mask.any():
+            syn = synthesize_from_carriers(ref_ff - ref_ff.mean(), list(carriers0))
+            ref_clean = inpaint_fft(ref_ff, filament_mask, syn + ref_ff.mean())
+        carriers = tuple(calculate_carriers(ref_clean - ref_clean.mean()))
+    except (RuntimeError, ValueError, ArithmeticError, IndexError):
+        # The cache is only an optimization; leave errors to the per-frame
+        # path instead of failing the whole run before its first frame.
+        return snapshot
+
+    for arr in (ref_ff, filament_mask, ref_clean):
+        arr.setflags(write=False)
+    return replace(
+        snapshot,
+        reference_precompute=ReferencePrecompute(
+            ref_ff=ref_ff,
+            carriers0=carriers0,
+            filament_mask=filament_mask,
+            ref_clean=ref_clean,
+            carriers=carriers,
+        ),
     )
 
 
@@ -189,14 +340,15 @@ def compute_frame(
     inputs: FrameInputs,
     *,
     progress_cb: Callable[[int, str], None] | None = None,
-    cancel: "CancelToken | None" = None,
+    cancel: CancelToken | None = None,
 ) -> FrameResult:
-    """Run the FCD pipeline on a single (ref, def) pair.
+    """Reconstruct the surface height of one reference and deformed image pair.
 
-    Pure modulo `progress_cb` (UI animation hook) and `cancel` (cooperative
-    cancellation). Returns η embedded in `inputs.ref_shape`.
+    ``progress_cb`` receives a percentage and a step label; ``cancel`` is
+    checked at each step. With ``fast_preview``, images whose longer side is at
+    least 5000 px are processed at half resolution and upsampled. Eta is
+    returned in mm with the shape ``inputs.ref_shape``.
     """
-    from openfcd.cli.cmd_run import _frame_calibration
     from openfcd.core.fcd import (
         calculate_carriers,
         carrier_amplitude,
@@ -227,6 +379,7 @@ def compute_frame(
         repair_eta_confidence_artifacts,
         suppress_nonphysical_eta_filaments,
     )
+    from openfcd.pipeline.inputs import frame_calibration
 
     ref_img = inputs.ref_img
     def_img = inputs.def_img
@@ -234,8 +387,12 @@ def compute_frame(
     process = inputs.process
     roi_box = inputs.roi_box
     robot_poly = inputs.robot_poly
+    robot_mask = None if inputs.robot_mask is None else np.asarray(inputs.robot_mask, dtype=bool)
+    robot_mask_info = dict(inputs.robot_mask_info)
     fast_preview = inputs.fast_preview
-    robot_pad_px = 4
+    robot_pad_px = inputs.robot_pad_px
+    robot_pad_mm = inputs.robot_pad_mm
+    reference_precompute = inputs.reference_precompute
 
     def _report(pct: int, label: str) -> None:
         if cancel is not None:
@@ -267,9 +424,9 @@ def compute_frame(
             def_img = zoom(def_img, scale, order=1)
             sigma = sigma * scale
             if robot_poly is not None:
-                robot_poly = Polygon(
-                    [(v[0] * scale, v[1] * scale) for v in robot_poly.vertices]
-                )
+                robot_poly = Polygon([(v[0] * scale, v[1] * scale) for v in robot_poly.vertices])
+            if robot_mask is not None:
+                robot_mask = zoom(robot_mask.astype(np.float32), scale, order=0) > 0.5
             if roi_box is not None:
                 roi_box = Box(
                     row0=int(roi_box.row0 * scale),
@@ -292,20 +449,43 @@ def compute_frame(
         def_img = def_img[r0:r1d, c0:c1d]
         if robot_poly is not None:
             robot_poly = robot_poly.shifted(-r0, -c0)
+        if robot_mask is not None:
+            robot_mask = robot_mask[r0:r1, c0:c1]
 
     _report(10, "Flatfield")
-    ref_ff = flatfield_normalize(ref_img, sigma=sigma)
+    cached_reference = reference_precompute
+    use_cached_reference = (
+        cached_reference is not None
+        and cached_reference.ref_ff.shape == ref_img.shape
+        and _original_shape is None
+    )
+    ref_ff = (
+        cached_reference.ref_ff
+        if use_cached_reference
+        else flatfield_normalize(ref_img, sigma=sigma)
+    )
     def_ff = flatfield_normalize(def_img, sigma=sigma, bg_src=ref_img)
     finite_def = np.isfinite(def_img)
     if finite_def.any():
-        max_level = 255.0 if float(np.nanmax(def_img)) > 1.5 else 1.0
+        # The bit depth is not stored with the image; infer it from the values.
+        brightest = float(np.nanmax(def_img))
+        max_level = 1.0 if brightest <= 1.5 else 255.0 if brightest <= 255.0 else 65535.0
         saturated = finite_def & ((def_img <= 0.0) | (def_img >= 0.995 * max_level))
         saturated_ratio = float(saturated.sum() / finite_def.size)
     else:
         saturated_ratio = 1.0
 
     _report(30, "Carriers")
-    carriers0 = calculate_carriers(ref_ff - ref_ff.mean())
+    carriers0 = (
+        list(cached_reference.carriers0)
+        if use_cached_reference
+        else calculate_carriers(ref_ff - ref_ff.mean())
+    )
+    # A margin in mm is converted with the same carrier calibration as eta.
+    if robot_pad_mm > 0:
+        robot_pad_px = int(
+            robot_pad_mm * carriers_pixel_per_mm(carriers0, geom.pattern_period_mm) + 0.5
+        )
 
     if process.auto_scale_ref:
         from openfcd.core.registration import scale_normalize_reference
@@ -318,41 +498,83 @@ def compute_frame(
             def_ff = def_ff[r0v : r0v + hv, c0v : c0v + wv]
             if robot_poly is not None:
                 robot_poly = robot_poly.shifted(-r0v, -c0v)
+            if robot_mask is not None:
+                robot_mask = robot_mask[r0v : r0v + hv, c0v : c0v + wv]
 
-    filament_mask = detect_filament_occluders(ref_ff, carriers0)
+    cache_still_matches = (
+        use_cached_reference
+        and ref_ff is cached_reference.ref_ff
+        and len(carriers0) == len(cached_reference.carriers0)
+        and all(carrier is cached for carrier, cached in zip(carriers0, cached_reference.carriers0))
+    )
+    filament_mask = (
+        cached_reference.filament_mask
+        if cache_still_matches
+        else detect_filament_occluders(ref_ff, carriers0)
+    )
     carrier_loss_mask = auto_mask(def_ff, carriers0, threshold_ratio=0.2, dilate_px=4)
     carrier_amp_map = carrier_amplitude(def_ff, carriers0)
 
     _report(45, "Inpaint")
-    if robot_poly is not None:
-        occlusion_mask = polygon_mask(ref_ff.shape, robot_poly, dilate_px=robot_pad_px)
-        occlusion_mask |= filament_mask
-        syn = synthesize_from_carriers(ref_ff - ref_ff.mean(), carriers0)
-        ref_clean = inpaint_fft(ref_ff, occlusion_mask, syn + ref_ff.mean())
-        carriers = calculate_carriers(ref_clean - ref_clean.mean())
+    # The body mask applies to the deformed image only. The reference is
+    # expected to show the bare pattern there; masking it too would cut an
+    # artificial hole and leave a ghost of the body.
+    if cache_still_matches:
+        ref_clean = cached_reference.ref_clean
+        carriers = list(cached_reference.carriers)
+    else:
+        ref_clean = ref_ff
+        if filament_mask.any():
+            syn = synthesize_from_carriers(ref_ff - ref_ff.mean(), carriers0)
+            ref_clean = inpaint_fft(ref_ff, filament_mask, syn + ref_ff.mean())
+        try:
+            carriers = calculate_carriers(ref_clean - ref_clean.mean())
+        except RuntimeError as exc:
+            # In a small ROI the occluder mask can cover too many pattern
+            # periods for the inpainted reference to be demodulated. The
+            # untouched reference already yielded valid carriers, so use it.
+            logger.warning("Carrier detection failed on the inpainted reference: %s", exc)
+            ref_clean = ref_ff
+            carriers = list(carriers0)
+    if robot_mask is not None:
+        if robot_mask.shape != ref_ff.shape:
+            raise ValueError(
+                f"Body mask shape {robot_mask.shape} does not match compute shape {ref_ff.shape}"
+            )
+        if robot_pad_px > 0 and robot_mask.any():
+            from skimage.morphology import dilation, disk
+
+            robot_occlusion_mask = dilation(robot_mask, disk(robot_pad_px))
+        else:
+            robot_occlusion_mask = robot_mask.copy()
+        occlusion_mask = robot_occlusion_mask | filament_mask
+        if robot_occlusion_mask.any():
+            syn2 = synthesize_from_carriers(ref_clean - ref_clean.mean(), carriers)
+            def_clean = inpaint_fft(def_ff, occlusion_mask, syn2 + ref_clean.mean())
+        else:
+            def_clean = def_ff
+    elif robot_poly is not None:
+        robot_occlusion_mask = polygon_mask(ref_ff.shape, robot_poly, dilate_px=robot_pad_px)
+        occlusion_mask = robot_occlusion_mask | filament_mask
         syn2 = synthesize_from_carriers(ref_clean - ref_clean.mean(), carriers)
         def_clean = inpaint_fft(def_ff, occlusion_mask, syn2 + ref_clean.mean())
     else:
+        # Without a given body mask, treat the main interior region of carrier
+        # loss as the body.
         auto_poly = find_oriented_polygon(carrier_loss_mask, edge_margin=20)
         if auto_poly is None:
             auto_box = find_largest_interior_blob(carrier_loss_mask, edge_margin=20)
             if auto_box is not None:
                 auto_poly = Polygon.from_box(auto_box)
         if auto_poly is not None:
-            occlusion_mask = polygon_mask(
-                ref_ff.shape, auto_poly, dilate_px=robot_pad_px
-            )
-            occlusion_mask |= filament_mask
-            syn = synthesize_from_carriers(ref_ff - ref_ff.mean(), carriers0)
-            ref_clean = inpaint_fft(ref_ff, occlusion_mask, syn + ref_ff.mean())
-            carriers = calculate_carriers(ref_clean - ref_clean.mean())
+            robot_occlusion_mask = polygon_mask(ref_ff.shape, auto_poly, dilate_px=robot_pad_px)
+            occlusion_mask = robot_occlusion_mask | filament_mask
             syn2 = synthesize_from_carriers(ref_clean - ref_clean.mean(), carriers)
             def_clean = inpaint_fft(def_ff, occlusion_mask, syn2 + ref_clean.mean())
         else:
+            robot_occlusion_mask = np.zeros_like(filament_mask, dtype=bool)
             occlusion_mask = filament_mask.copy()
-            ref_clean = ref_ff
             def_clean = def_ff
-            carriers = carriers0
     glint_anchor_mask = occlusion_mask | filament_mask | carrier_loss_mask
 
     def _finalize_eta(eta: np.ndarray, px_per_mm: float) -> tuple[np.ndarray, float]:
@@ -369,9 +591,7 @@ def compute_frame(
             px_per_mm = px_per_mm / _downsample_scale
         if small_hole_radius_mm > 0:
             _report(98, "Fill holes")
-            eta = fill_small_eta_holes(
-                eta, px_per_mm=px_per_mm, radius_mm=small_hole_radius_mm
-            )
+            eta = fill_small_eta_holes(eta, px_per_mm=px_per_mm, radius_mm=small_hole_radius_mm)
         return eta, float(px_per_mm)
 
     def _finalize_qc_map(arr: np.ndarray) -> np.ndarray:
@@ -381,9 +601,7 @@ def compute_frame(
 
         up = round(1.0 / _downsample_scale)
         order = 0 if arr.dtype == bool else 1
-        out = _zoom(
-            arr.astype(np.float32) if arr.dtype == bool else arr, up, order=order
-        )
+        out = _zoom(arr.astype(np.float32) if arr.dtype == bool else arr, up, order=order)
         if arr.dtype == bool:
             return out > 0.5
         return out
@@ -417,8 +635,16 @@ def compute_frame(
             "poisson_residual_x": np.zeros_like(eta_mm, dtype=np.float64),
             "poisson_residual_y": np.zeros_like(eta_mm, dtype=np.float64),
             "curl_inconsistency": np.zeros_like(eta_mm, dtype=np.float64),
+            "robot_occlusion_mask": _finalize_qc_map(robot_occlusion_mask),
+            # occlusion_mask is the union of the body and filament masks and
+            # keeps its name for existing readers.
+            "occlusion_mask": _finalize_qc_map(occlusion_mask),
+            "filament_mask": _finalize_qc_map(filament_mask),
         }
         qc_attrs = {
+            "robot_pad_px": int(robot_pad_px),
+            "robot_pad_mm": float(robot_pad_mm),
+            "mask_provenance": "compute_frame.calibrated_carrier_scale",
             "saturated_ratio": saturated_ratio,
             "invalid_ratio": float((~valid_mask).sum() / valid_mask.size),
             "carrier_amp_median": float(np.nanmedian(qc_datasets["carrier_amplitude"])),
@@ -427,6 +653,15 @@ def compute_frame(
             "phase_residual_rms": 0.0,
             "slope_rms": 0.0,
         }
+        if robot_mask_info:
+            qc_attrs.update(
+                {
+                    "mask_provenance": robot_mask_info.get("source", "auto_mask"),
+                    "mask_run_id": robot_mask_info.get("run_id", ""),
+                    "mask_visibility": robot_mask_info.get("visibility", "present"),
+                    "mask_confidence": float(robot_mask_info.get("confidence", 0.0)),
+                }
+            )
         _report(100, "Done")
         eta_full = _embed_eta(eta_mm, inputs.ref_shape, inputs.roi_box)
         qc_full = {
@@ -438,7 +673,7 @@ def compute_frame(
             qc_datasets=qc_full,
             diagnostics={
                 "pixel_per_mm": float(px_per_mm),
-                "calibration": _frame_calibration(px_per_mm, geom),
+                "calibration": frame_calibration(px_per_mm, geom),
                 "qc_attrs": qc_attrs,
             },
         )
@@ -449,10 +684,11 @@ def compute_frame(
     raw_eta[occlusion_mask] = np.nan
 
     _report(80, "Detrend")
+    plane_x = plane_y = 0.0
     if process.detrend == "plane":
         valid = np.isfinite(raw_eta) & ~edge_margin_mask(raw_eta.shape, 20)
         if valid.sum() > 100:
-            raw_eta = detrend_plane(raw_eta, valid=valid)
+            raw_eta, (plane_x, plane_y) = detrend_plane(raw_eta, valid=valid)
 
     _report(85, "Calibrate")
     px_per_mm = carriers_pixel_per_mm(carriers, geom.pattern_period_mm)
@@ -490,17 +726,21 @@ def compute_frame(
         glint_anchor_mask = glint_anchor_mask | artifact_mask
 
     _report(95, "Glint suppress")
-    eta_mm = suppress_nonphysical_eta_filaments(
-        eta_mm, low_signal_mask=glint_anchor_mask
-    )
+    eta_mm = suppress_nonphysical_eta_filaments(eta_mm, low_signal_mask=glint_anchor_mask)
 
-    measured_sx = -disp_u / (geom.alpha * geom.h_p_eff_mm * px_per_mm)
-    measured_sy = -disp_v / (geom.alpha * geom.h_p_eff_mm * px_per_mm)
+    # The plane removed from eta is also removed from the measured slope, so
+    # that a small camera shift does not count as an integration error.
+    measured_sx = (-disp_u - plane_x) / (geom.alpha * geom.h_p_eff_mm * px_per_mm)
+    measured_sy = (-disp_v - plane_y) / (geom.alpha * geom.h_p_eff_mm * px_per_mm)
     eta_mm, px_per_mm = _finalize_eta(eta_mm, px_per_mm)
     measured_sx = _finalize_qc_map(measured_sx)
     measured_sy = _finalize_qc_map(measured_sy)
     diagnostics = poisson_residual_diagnostics(
-        eta_mm, measured_sx, measured_sy, px_per_mm=px_per_mm
+        eta_mm,
+        measured_sx,
+        measured_sy,
+        px_per_mm=px_per_mm,
+        valid_mask=np.isfinite(eta_mm),
     )
 
     valid_mask = np.isfinite(eta_mm)
@@ -513,13 +753,21 @@ def compute_frame(
         "poisson_residual_x": _finalize_qc_map(np.asarray(diagnostics["poisson_residual_x"])),
         "poisson_residual_y": _finalize_qc_map(np.asarray(diagnostics["poisson_residual_y"])),
         "curl_inconsistency": _finalize_qc_map(np.asarray(diagnostics["curl_inconsistency"])),
+        "robot_occlusion_mask": _finalize_qc_map(robot_occlusion_mask),
+        # occlusion_mask is the union of the body and filament masks and keeps
+        # its name for existing readers.
+        "occlusion_mask": _finalize_qc_map(occlusion_mask),
+        "filament_mask": _finalize_qc_map(filament_mask),
     }
     curl = qc_datasets["curl_inconsistency"]
     curl_valid = np.isfinite(curl)
     phase_valid = np.isfinite(phase_residual)
     slope_mag = np.sqrt(measured_sx**2 + measured_sy**2)
-    slope_valid = np.isfinite(slope_mag)
+    slope_valid = valid_mask & np.isfinite(slope_mag)
     qc_attrs = {
+        "robot_pad_px": int(robot_pad_px),
+        "robot_pad_mm": float(robot_pad_mm),
+        "mask_provenance": "compute_frame.calibrated_carrier_scale",
         "saturated_ratio": saturated_ratio,
         "invalid_ratio": float((~valid_mask).sum() / valid_mask.size),
         "carrier_amp_median": float(np.nanmedian(qc_datasets["carrier_amplitude"])),
@@ -529,13 +777,24 @@ def compute_frame(
         ),
         "phase_residual_rms": (
             float(np.sqrt(np.nanmean(phase_residual[phase_valid] ** 2)))
-            if phase_valid.any() else float("nan")
+            if phase_valid.any()
+            else float("nan")
         ),
         "slope_rms": (
             float(np.sqrt(np.nanmean(slope_mag[slope_valid] ** 2)))
-            if slope_valid.any() else float("nan")
+            if slope_valid.any()
+            else float("nan")
         ),
     }
+    if robot_mask_info:
+        qc_attrs.update(
+            {
+                "mask_provenance": robot_mask_info.get("source", "auto_mask"),
+                "mask_run_id": robot_mask_info.get("run_id", ""),
+                "mask_visibility": robot_mask_info.get("visibility", "present"),
+                "mask_confidence": float(robot_mask_info.get("confidence", 0.0)),
+            }
+        )
     _report(100, "Done")
     eta_full = _embed_eta(eta_mm, inputs.ref_shape, inputs.roi_box)
     qc_full = {
@@ -547,7 +806,10 @@ def compute_frame(
         qc_datasets=qc_full,
         diagnostics={
             "pixel_per_mm": float(px_per_mm),
-            "calibration": _frame_calibration(px_per_mm, geom),
+            "robot_pad_px": int(robot_pad_px),
+            "robot_pad_mm": float(robot_pad_mm),
+            "mask_provenance": "compute_frame.calibrated_carrier_scale",
+            "calibration": frame_calibration(px_per_mm, geom),
             "qc_attrs": qc_attrs,
         },
     )
@@ -556,8 +818,9 @@ def compute_frame(
 def _embed_eta(
     eta_mm: np.ndarray,
     ref_shape: tuple[int, int],
-    roi_box: "Box | None",
+    roi_box: Box | None,
 ) -> np.ndarray:
+    """Center a cropped eta field within the ROI of a NaN array of ``ref_shape``."""
     h_ref, w_ref = ref_shape
     if eta_mm.shape == ref_shape:
         return eta_mm
@@ -576,16 +839,14 @@ def _embed_eta(
     ef_h = min(eh, box_h - dr)
     ef_w = min(ew, box_w - dc)
     if ef_h > 0 and ef_w > 0:
-        eta_full[r0 + dr : r0 + dr + ef_h, c0 + dc : c0 + dc + ef_w] = eta_mm[
-            :ef_h, :ef_w
-        ]
+        eta_full[r0 + dr : r0 + dr + ef_h, c0 + dc : c0 + dc + ef_w] = eta_mm[:ef_h, :ef_w]
     return eta_full
 
 
 def _embed_qc(
     arr: np.ndarray,
     ref_shape: tuple[int, int],
-    roi_box: "Box | None",
+    roi_box: Box | None,
 ) -> np.ndarray:
     data = np.asarray(arr)
     if data.shape == ref_shape:

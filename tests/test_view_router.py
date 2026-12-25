@@ -1,13 +1,14 @@
 """Unit tests for ViewRouter."""
+
 from __future__ import annotations
 
-import pytest
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 
 def _make_router():
     """Create a ViewRouter with a mock QStackedWidget (no Qt display needed)."""
     from openfcd.gui.controllers.view_router import ViewRouter
+
     stack = MagicMock()
     return ViewRouter(stack), stack
 
