@@ -7,6 +7,14 @@ authors:
   - family-names: Zhang
     given-names: Xingdong
 version: 0.1.0
+date-released: 2026-12-25
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25628089
+    description: "Version 0.1.0"
+  - type: doi
+    value: 10.5281/zenodo.25628088
+    description: "All versions"
 license: MIT
 repository-code: "https://github.com/xunhe730/OpenFCD"
 keywords:

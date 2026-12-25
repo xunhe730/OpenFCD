@@ -2,6 +2,7 @@
 
 [![Tests](https://github.com/xunhe730/OpenFCD/actions/workflows/tests.yml/badge.svg)](https://github.com/xunhe730/OpenFCD/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25628088.svg)](https://doi.org/10.5281/zenodo.25628088)
 
 OpenFCD measures the height of a liquid surface, η(x, y, t), from video of a
 checkerboard seen through the liquid. It implements fast checkerboard
@@ -142,6 +143,9 @@ two optical layers and requires the amplitude to agree within 2%. See
 If OpenFCD contributes to a publication, please cite the software version you
 used and the method paper by Wildeman (2018). GitHub's **Cite this repository**
 button provides the software reference, taken from [CITATION.cff](CITATION.cff).
+Every release is archived on [Zenodo](https://doi.org/10.5281/zenodo.25628088)
+with its own DOI; version 0.1.0 is
+[10.5281/zenodo.25628089](https://doi.org/10.5281/zenodo.25628089).
 
 - S. Wildeman, *Real-time quantitative Schlieren imaging by fast Fourier
   demodulation of a checkered backdrop*, Experiments in Fluids **59**, 97 (2018).
