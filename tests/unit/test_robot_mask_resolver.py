@@ -91,6 +91,15 @@ def test_box_fit_becomes_the_real_fcd_mask() -> None:
     assert np.all(fitted[raw])
 
 
+def test_box_fit_covers_every_pixel_of_the_mask() -> None:
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        raw = np.zeros((40, 40), dtype=bool)
+        raw[tuple(rng.integers(5, 35, size=(2, 12)))] = True
+        fitted, _ = fit_auto_mask_for_compute(raw, fit_mode="box", box_method="min_area_rect")
+        assert np.all(fitted[raw])
+
+
 def test_auto_mode_rejects_candidate_run(tmp_path) -> None:
     project = tmp_path / "p.ofcd"
     store = AutoMaskStore(project)

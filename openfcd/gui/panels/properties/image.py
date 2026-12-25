@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
@@ -75,6 +77,9 @@ class ImagePropertiesPanel(QWidget):
 
     @staticmethod
     def _style_spin_box(spin_box: QAbstractSpinBox) -> None:
+        if sys.platform != "darwin":  # styled boxes lose their arrows elsewhere
+            spin_box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+
         def apply() -> None:
             spin_box.setStyleSheet(f"""
                 QAbstractSpinBox {{

@@ -38,4 +38,4 @@ def test_folder_is_opened_where_selecting_is_not_supported(monkeypatch, tmp_path
     path = tmp_path / "s1.json"
     path.touch()
     scene_coordinator.reveal_in_file_browser(path)
-    assert opened == [str(tmp_path)]
+    assert [Path(folder) for folder in opened] == [tmp_path]

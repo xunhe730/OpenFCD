@@ -421,10 +421,11 @@ def _require_unused(tmp_path: Path) -> None:
         return
     try:
         h5py.File(tmp_path, "r+").close()
-    except BlockingIOError as exc:
-        raise RuntimeError(f"Another process is writing {tmp_path.with_suffix('')}") from exc
-    except OSError:
-        pass  # left behind by an interrupted run
+    except OSError as exc:
+        # The exception type for a locked file depends on the platform.
+        if "unable to lock file" in str(exc):
+            raise RuntimeError(f"Another process is writing {tmp_path.with_suffix('')}") from exc
+        # Any other error: a file left behind by an interrupted run.
 
 
 def _finite_median(samples: np.ndarray) -> np.ndarray:

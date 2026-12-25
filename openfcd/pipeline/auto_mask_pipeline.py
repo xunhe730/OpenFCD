@@ -283,12 +283,22 @@ def _fake_propagate(
     return out, {"mode": "fake", "frame_meta": frame_meta, "_raw_frames": {}}
 
 
+def _split_command(command: str, *, windows: bool = sys.platform == "win32") -> list[str]:
+    """Split a command line into arguments; on Windows a backslash separates folders."""
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if windows:
+        lexer.escape = ""
+    return list(lexer)
+
+
 def _default_backend_command(options: AutoMaskOptions) -> list[str]:
     env_cmd = os.environ.get("OPENFCD_AUTO_MASK_BACKEND_COMMAND")
     if options.backend_command:
-        return shlex.split(options.backend_command)
+        return _split_command(options.backend_command)
     if env_cmd:
-        return shlex.split(env_cmd)
+        return _split_command(env_cmd)
     if options.backend == "sam2":
         return [sys.executable, "-m", "openfcd.backends.sam2_mask_backend"]
     raise RuntimeError(

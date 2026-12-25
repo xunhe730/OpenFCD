@@ -415,7 +415,7 @@ def write_candidate(
     from skimage.io import imsave
 
     id_path = Path(candidate_id)
-    if not id_path.parts or id_path.is_absolute() or ".." in id_path.parts:
+    if not id_path.parts or id_path.anchor or ".." in id_path.parts:
         raise ValueError(f"Invalid reference candidate ID: {candidate_id!r}")
     directory = _candidate_dir(project_dir, candidate_id)
     if directory.exists():

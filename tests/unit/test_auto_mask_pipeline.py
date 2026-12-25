@@ -501,6 +501,17 @@ def test_default_sam2_backend_command_is_subprocess_only() -> None:
     assert cmd[-2:] == ["-m", "openfcd.backends.sam2_mask_backend"]
 
 
+def test_backend_command_is_split_like_the_platform_does() -> None:
+    from openfcd.pipeline.auto_mask_pipeline import _split_command
+
+    posix = _split_command("python '/my tools/mask.py' --model=a\\ b", windows=False)
+    assert posix == ["python", "/my tools/mask.py", "--model=a b"]
+    windows = _split_command(
+        r'C:\Python\python.exe "C:\my tools\mask.py" --model="a b"', windows=True
+    )
+    assert windows == [r"C:\Python\python.exe", r"C:\my tools\mask.py", "--model=a b"]
+
+
 def test_sam2_backend_main_creates_missing_work_dir(monkeypatch, tmp_path: Path) -> None:
     from openfcd.backends import sam2_mask_backend
 

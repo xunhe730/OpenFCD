@@ -114,7 +114,7 @@ ERROR = LIGHT_PALETTE["ERROR"]
 ERROR_BG = LIGHT_PALETTE["ERROR_BG"]
 SELECTION_BG = LIGHT_PALETTE["SELECTION_BG"]
 
-FONT_UI = "Inter, SF Pro Text, system-ui, sans-serif"
+FONT_UI = "Inter, SF Pro Text, Segoe UI, system-ui, sans-serif"
 FONT_MONO = "JetBrains Mono, SF Mono, Consolas, monospace"
 
 RADIUS_SM = 4

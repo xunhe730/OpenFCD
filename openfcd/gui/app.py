@@ -40,6 +40,8 @@ def main() -> None:
 
     sys.excepthook = _report_exception
     app = QApplication(sys.argv)
+    if sys.platform == "win32":
+        app.setStyle("Fusion")  # the native style draws styled check boxes and arrows incompletely
     app.setApplicationName("OpenFCD")
     app.setWindowIcon(get_app_icon())
     win = MainWindow()

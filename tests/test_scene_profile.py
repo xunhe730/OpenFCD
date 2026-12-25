@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 
 import numpy as np
@@ -264,11 +265,15 @@ def test_profile_scene_cache_miss_frame_read_is_background(
 
     original_read_frame = HDF5ResultStore.read_frame
 
-    def slow_read_frame(self, batch: str, frame_idx: int):
-        time.sleep(0.25)
+    may_read = threading.Event()
+    reading_threads = []
+
+    def blocked_read_frame(self, batch: str, frame_idx: int):
+        reading_threads.append(threading.get_ident())
+        may_read.wait(5)
         return original_read_frame(self, batch, frame_idx)
 
-    monkeypatch.setattr(HDF5ResultStore, "read_frame", slow_read_frame)
+    monkeypatch.setattr(HDF5ResultStore, "read_frame", blocked_read_frame)
 
     spec = SceneSpec(
         id="p-async",
@@ -280,14 +285,14 @@ def test_profile_scene_cache_miss_frame_read_is_background(
     )
     profile_view.load(spec, tmp_path)
 
-    t0 = time.perf_counter()
     _flush_render(profile_view)
-    elapsed = time.perf_counter() - t0
 
-    assert elapsed < 0.1
     assert 0 not in profile_view._eta_frames
+    may_read.set()
     _finish_async_profile_load(qapp, profile_view, 0)
     assert 0 in profile_view._eta_frames
+    assert reading_threads
+    assert threading.get_ident() not in reading_threads
 
 
 def test_profile_scene_coalesces_rapid_uncached_frame_requests(

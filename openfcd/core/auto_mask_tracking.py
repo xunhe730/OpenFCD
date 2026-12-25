@@ -152,8 +152,9 @@ def mask_to_box_polygon(mask: np.ndarray, *, method: str = "min_area_rect") -> P
     order = np.argsort(eigvals)[::-1]
     basis = eigvecs[:, order]
     coords = (pts - center) @ basis
-    lo = coords.min(axis=0)
-    hi = coords.max(axis=0)
+    # The outermost pixels lie on the border; keep them inside despite rounding.
+    lo = coords.min(axis=0) - 1e-6
+    hi = coords.max(axis=0) + 1e-6
     corners_local = np.array(
         [
             [lo[0], lo[1]],
